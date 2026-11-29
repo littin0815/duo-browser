@@ -3,6 +3,8 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- App 內更新：下載新版 APK 後交給系統安裝程式（使用者仍要在系統畫面按「安裝」） -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-feature android:name="android.hardware.gamepad" android:required="false" />
@@ -129,5 +131,12 @@
             android:screenOrientation="landscape"
             android:taskAffinity="${applicationId}.screen"
             android:windowSoftInputMode="adjustNothing" />
+
+        <!-- 更新用：把下載好的 APK 交給系統安裝程式（不公開，只有安裝時的單次讀取授權） -->
+        <provider
+            android:name=".UpdateFileProvider"
+            android:authorities="${applicationId}.update"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>

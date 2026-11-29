@@ -1087,10 +1087,254 @@ class BrowserUi(
     private fun hideLinkMenu(animate: Boolean = true) {
         val s = linkSheet ?: return
         linkSheet = null; linkCard = null
+        sheetOnClose?.let { sheetOnClose = null; it() }
         if (animate) s.animate().alpha(0f).setDuration(T.DUR_OUT).setInterpolator(T.EASE_IN)
             .withEndAction { (s.parent as? ViewGroup)?.removeView(s) }.start()
         else (s.parent as? ViewGroup)?.removeView(s)
         if (panel.visibility != View.VISIBLE && editPanel.visibility != View.VISIBLE) showMenuBtn()
+    }
+
+    // ---------------- 更新視窗 ----------------
+
+    /** 浮動卡片關掉時要做的事（更新視窗：取消下載） */
+    private var sheetOnClose: (() -> Unit)? = null
+
+    /**
+     * 有新版本時的視窗（下屏中間，和長按選單共用同一層，手把操作、返回鍵關閉都一樣）：
+     * 版本號、更新內容、「下載並更新」→ 進度 →「安裝」。沒附 APK 時改成開 GitHub 的下載頁。
+     */
+    fun showUpdateDialog() {
+        val r = UpdateChecker.release
+        if (r == null || !UpdateChecker.isNewer(r.version, UpdateChecker.currentVersion())) return
+        if (linkSheet != null || editPanel.visibility == View.VISIBLE) return
+        closeAll()
+        val host = bottom.overlay
+        val W = host.width.takeIf { it > 0 } ?: ctx.resources.displayMetrics.widthPixels
+        val H = host.height.takeIf { it > 0 } ?: ctx.resources.displayMetrics.heightPixels
+
+        var job: UpdateChecker.Download? = null
+        val scrim = FrameLayout(ctx).apply {
+            setBackgroundColor(0x66000000)
+            isClickable = true
+            setOnClickListener { hideLinkMenu() }
+        }
+        val card = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            background = ShellDrawable(density, T.solid(0xFA), 24f, T.EDGE_STRONG, sheen = true)
+            setPadding(dp(22), dp(18), dp(22), dp(18))
+            isClickable = true
+            elevation = dp(10).toFloat()
+        }
+
+        // 標題列：圖示、「有新版本」、關閉
+        val head = hRow()
+        ScreenView.logo(ctx)?.let { bmp ->
+            head.addView(ImageView(ctx).apply { setImageBitmap(bmp) }, LinearLayout.LayoutParams(dp(48), dp(48)).apply { rightMargin = dp(14) })
+        }
+        head.addView(TextView(ctx).apply {
+            text = L.t("有新版本", "有新版本", "New version available")
+            textSize = 22f; setTextColor(T.TEXT); typeface = Typeface.DEFAULT_BOLD
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        head.addView(ImageView(ctx).apply {
+            setImageDrawable(Icon("close", T.TEXT2, dp(20)))
+            scaleType = ImageView.ScaleType.CENTER
+            contentDescription = L.t("關閉", "关闭", "Close")
+            isFocusable = true
+            background = StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_pressed), ShellDrawable(density, T.SURFACE_HI, 22f))
+                addState(intArrayOf(android.R.attr.state_focused), ShellDrawable(density, T.SURFACE_HI, 22f, T.FOCUS, 2f))
+                addState(intArrayOf(), ShellDrawable(density, Color.TRANSPARENT, 22f))
+            }
+            setOnClickListener { hideLinkMenu() }
+        }, LinearLayout.LayoutParams(dp(44), dp(44)))
+        card.addView(head)
+
+        // 目前 v2.2.0 → v2.3.0
+        val ver = hRow().apply { setPadding(0, dp(12), 0, dp(12)) }
+        ver.addView(TextView(ctx).apply {
+            text = L.t("目前 v", "当前 v", "Current v") + UpdateChecker.currentVersion() + "  →  "
+            textSize = 14f; setTextColor(T.TEXT3)
+        })
+        ver.addView(chip("v" + r.version, T.ACCENT))
+        card.addView(ver)
+
+        fun divider() = View(ctx).apply { setBackgroundColor(T.EDGE) }
+        card.addView(divider(), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1))
+
+        // 更新內容（可捲動，最高約下屏的四成）
+        val maxNotes = (H * 0.4f).toInt()
+        val notesScroll = object : ScrollView(ctx) {
+            override fun onMeasure(w: Int, h: Int) =
+                super.onMeasure(w, View.MeasureSpec.makeMeasureSpec(maxNotes, View.MeasureSpec.AT_MOST))
+        }.apply { isVerticalScrollBarEnabled = true; isFocusable = false }
+        val notesBox = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(6), 0, dp(4)) }
+        val notes = releaseNotes(r.notes)
+        notesBox.addView(TextView(ctx).apply {
+            text = notes ?: L.t("這個版本沒有寫更新內容", "这个版本没有写更新内容", "No release notes")
+            textSize = 14f; setTextColor(T.TEXT2); setLineSpacing(0f, 1.3f)
+        })
+        notesBox.addView(TextView(ctx).apply {
+            text = L.t("在 GitHub 查看這個版本  ↗", "在 GitHub 查看这个版本  ↗", "View this release on GitHub  ↗")
+            textSize = 13f; setTextColor(T.ACCENT)
+            minHeight = dp(40); gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), 0, dp(6), 0)
+            isFocusable = true
+            background = StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_pressed), ShellDrawable(density, T.SURFACE_HI, 10f))
+                addState(intArrayOf(android.R.attr.state_focused), ShellDrawable(density, T.SURFACE_HI, 10f, T.FOCUS, 2f))
+                addState(intArrayOf(), ShellDrawable(density, Color.TRANSPARENT, 10f))
+            }
+            setOnClickListener { hideLinkMenu(); openUrl(r.page) }
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4) })
+        notesScroll.addView(notesBox)
+        card.addView(notesScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        card.addView(divider(), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1))
+
+        // 下載進度（下載時才出現）
+        val status = TextView(ctx).apply { textSize = 13f; setTextColor(T.TEXT3); visibility = View.GONE }
+        val bar = ProgressBar(ctx, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 1000; visibility = View.GONE
+            progressTintList = android.content.res.ColorStateList.valueOf(T.ACCENT)
+            progressBackgroundTintList = android.content.res.ColorStateList.valueOf(T.SURFACE_HI)
+        }
+        card.addView(status, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(12) })
+        card.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(6)).apply { topMargin = dp(6) })
+
+        // 按鈕：稍後／下載並更新（→ 取消 → 安裝）
+        fun button(primary: Boolean) = TextView(ctx).apply {
+            textSize = 15f; gravity = Gravity.CENTER
+            typeface = if (primary) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            setTextColor(if (primary) T.ON_ACCENT else T.TEXT)
+            minHeight = dp(48); setPadding(dp(20), 0, dp(20), 0)
+            isFocusable = true
+            val fill = if (primary) T.ACCENT else T.SURFACE_HI
+            background = StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_focused), ShellDrawable(density, fill, 24f, T.FOCUS, 3f))
+                addState(intArrayOf(), ShellDrawable(density, fill, 24f))
+            }
+            Motion.polish(this, focusGrow = false)
+        }
+        val later = button(false).apply { text = L.t("稍後", "稍后", "Later"); setOnClickListener { hideLinkMenu() } }
+        val main = button(true)
+        val sizeText = if (r.apkSize > 0) " · %.1f MB".format(r.apkSize / 1048576.0) else ""
+        fun setIdle() {
+            main.text = if (r.apkUrl != null) L.t("下載並更新", "下载并更新", "Download & update") + sizeText
+                else L.t("前往下載頁", "前往下载页", "Open download page")
+        }
+        // 已經下載好（之前按過、視窗被關掉或介面重建）：直接是「安裝」
+        var ready = UpdateChecker.isReady(r)
+        fun showReady() {
+            status.visibility = View.VISIBLE; status.setTextColor(T.TEXT3)
+            bar.visibility = View.VISIBLE; bar.isIndeterminate = false; bar.progress = 1000
+            status.text = L.t("下載完成，按「安裝」更新（資料都會保留）", "下载完成，按“安装”更新（数据都会保留）",
+                "Downloaded — tap Install to update (your data is kept)")
+            main.text = L.t("安裝", "安装", "Install")
+        }
+        if (ready) showReady() else setIdle()
+        main.setOnClickListener {
+            val running = job
+            when {
+                r.apkUrl == null -> { hideLinkMenu(); openUrl(r.page) }
+                ready -> { if (UpdateChecker.install()) hideLinkMenu() }
+                running != null && !running.cancelled -> {
+                    running.cancelled = true; job = null
+                    status.visibility = View.GONE; bar.visibility = View.GONE; setIdle()
+                }
+                else -> {
+                    status.visibility = View.VISIBLE; status.setTextColor(T.TEXT3)
+                    status.text = L.t("下載中…", "下载中…", "Downloading…")
+                    bar.visibility = View.VISIBLE; bar.isIndeterminate = true
+                    main.text = L.t("取消", "取消", "Cancel")
+                    job = UpdateChecker.download(r, onProgress = { got, total ->
+                        if (total > 0) {
+                            bar.isIndeterminate = false
+                            bar.progress = (got * 1000 / total).toInt()
+                            status.text = L.t("下載中… ", "下载中… ", "Downloading… ") +
+                                "%.1f / %.1f MB".format(got / 1048576.0, total / 1048576.0)
+                        }
+                    }) { err ->
+                        if (err == null) {
+                            ready = true
+                            showReady()
+                        } else {
+                            job = null
+                            bar.visibility = View.GONE
+                            status.setTextColor(T.DANGER); status.text = err
+                            main.text = L.t("重試", "重试", "Retry")
+                        }
+                    }
+                }
+            }
+        }
+        val btns = hRow().apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL; setPadding(0, dp(14), 0, 0) }
+        btns.addView(later, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(10) })
+        btns.addView(main)
+        card.addView(btns, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        val cw = minOf(dp(560), W - dp(32))
+        scrim.addView(card, FrameLayout.LayoutParams(cw, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+        host.addView(scrim, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        linkSheet = scrim; linkCard = card
+        sheetOnClose = { job?.cancelled = true }
+        menuBtn.visibility = View.GONE
+        card.scaleX = 0.94f; card.scaleY = 0.94f; card.alpha = 0f
+        card.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(T.DUR).setInterpolator(T.EASE).start()
+        scrim.alpha = 0f
+        scrim.animate().alpha(1f).setDuration(T.DUR).setInterpolator(T.EASE).start()
+        card.post { if (!card.isInTouchMode) main.requestFocusFromTouch() }
+    }
+
+    /**
+     * GitHub Release 說明（Markdown）→ 視窗裡的文字：標題變粗、清單加圓點、**粗體**、`程式碼`、[連結](網址) 只留文字。
+     * 最後的「安裝：…」說明是給網頁看的，視窗裡不顯示。
+     */
+    private fun releaseNotes(md: String): CharSequence? {
+        val sb = android.text.SpannableStringBuilder()
+        val inline = Regex("""\*\*(.+?)\*\*|`([^`]+)`|\[([^\]]+)]\([^)]*\)""")
+        fun appendInline(s: String) {
+            var i = 0
+            for (m in inline.findAll(s)) {
+                sb.append(s, i, m.range.first)
+                val start = sb.length
+                when {
+                    m.groups[1] != null -> { sb.append(m.groupValues[1]); sb.setSpan(android.text.style.StyleSpan(Typeface.BOLD), start, sb.length, 0) }
+                    m.groups[2] != null -> { sb.append(m.groupValues[2]); sb.setSpan(android.text.style.TypefaceSpan("monospace"), start, sb.length, 0) }
+                    else -> sb.append(m.groupValues[3])
+                }
+                i = m.range.last + 1
+            }
+            sb.append(s, i, s.length)
+        }
+        for (raw in md.replace("\r\n", "\n").lines()) {
+            val line = raw.trimEnd()
+            val t = line.trim()
+            if (t.isEmpty()) continue
+            if (t.startsWith("安裝：") || t.startsWith("安装：") || t.startsWith("Install:", true) ||
+                t.startsWith("**Full Changelog", true) || t.startsWith("Full Changelog", true)) continue
+            if (sb.isNotEmpty()) sb.append('\n')
+            val h = Regex("^#{1,6}\\s+(.*)").find(t)
+            val li = Regex("^[-*+]\\s+(.*)").find(t)
+            when {
+                h != null -> {
+                    if (sb.isNotEmpty()) sb.append('\n')
+                    val start = sb.length
+                    appendInline(h.groupValues[1].trimEnd('#', ' '))
+                    sb.setSpan(android.text.style.StyleSpan(Typeface.BOLD), start, sb.length, 0)
+                    sb.setSpan(android.text.style.ForegroundColorSpan(T.TEXT), start, sb.length, 0)
+                    sb.setSpan(android.text.style.RelativeSizeSpan(1.08f), start, sb.length, 0)
+                }
+                li != null -> {
+                    val start = sb.length
+                    val indent = (line.length - line.trimStart().length) / 2
+                    sb.append("•  ")
+                    appendInline(li.groupValues[1])
+                    val lead = dp(4) + indent * dp(16)
+                    sb.setSpan(android.text.style.LeadingMarginSpan.Standard(lead, lead + dp(16)), start, sb.length, 0)
+                }
+                else -> appendInline(t)
+            }
+        }
+        return sb.takeIf { it.isNotEmpty() }
     }
 
     private fun copyText(text: String, done: String) {
@@ -1161,6 +1405,8 @@ class BrowserUi(
             when (code) {
                 KeyEvent.KEYCODE_DPAD_UP -> moveFocus(lc, View.FOCUS_UP)
                 KeyEvent.KEYCODE_DPAD_DOWN -> moveFocus(lc, View.FOCUS_DOWN)
+                KeyEvent.KEYCODE_DPAD_LEFT -> moveFocus(lc, View.FOCUS_LEFT)   // 更新視窗的兩個按鈕
+                KeyEvent.KEYCODE_DPAD_RIGHT -> moveFocus(lc, View.FOCUS_RIGHT)
                 else -> when (action) {
                     PadAction.CLICK -> lc.findFocus()?.performClick()
                     PadAction.BACK, PadAction.MENU, PadAction.URL_BAR -> hideLinkMenu()
@@ -1280,8 +1526,8 @@ class BrowserUi(
             val c = card()
             row(c, "bell", L.t("有新版本 ", "有新版本 ", "New version ") + Session.prefs.latestVersion,
                 L.t("目前 ", "当前 ", "Current ") + UpdateChecker.currentVersion(),
-                trailing = if (AppInfo.ITCH_URL.isNotBlank()) chip(L.t("前往下載", "前往下载", "Download"), T.ACCENT) else null,
-                onClick = if (AppInfo.ITCH_URL.isNotBlank()) ({ openUrl(AppInfo.ITCH_URL) }) else null)
+                trailing = chip(L.t("查看更新", "查看更新", "See what's new"), T.ACCENT),
+                onClick = { openUpdate() })
         }
         val b = Session.browser
         if (b != null) {
@@ -2294,21 +2540,20 @@ class BrowserUi(
             if (UpdateChecker.enabled) row(c, "download", L.t("檢查更新", "检查更新", "Check for updates"), null) {
                 flash(L.t("檢查中…", "检查中…", "Checking…"))
                 UpdateChecker.check(force = true) { r ->
-                    flash(when (r) {
-                        true -> L.t("有新版本 ", "有新版本 ", "New version ") + Session.prefs.latestVersion
-                        false -> L.t("已是最新版本", "已是最新版本", "You're up to date")
-                        null -> L.t("無法檢查更新，請確認網路連線", "无法检查更新，请确认网络连接", "Couldn't check — please check your connection")
-                    })
-                    showAbout()
+                    when (r) {
+                        true -> showUpdateDialog()
+                        false -> flash(L.t("已是最新版本", "已是最新版本", "You're up to date"))
+                        null -> flash(L.t("無法檢查更新，請確認網路連線", "无法检查更新，请确认网络连接", "Couldn't check — please check your connection"))
+                    }
                 }
             }
         }
 
         val pr = section(L.t("隱私", "隐私", "Privacy"))
         pr.addView(cardNote(L.t(
-            "本 App 不蒐集、不上傳任何個人資料，也沒有廣告或分析追蹤。瀏覽紀錄、Cookie、書籤與設定都只存在這台裝置上。檢查更新時只會向 itch.io 查詢最新的版本號碼。你造訪的網站有它們自己的隱私政策。",
-            "本应用不收集、不上传任何个人数据，也没有广告或分析追踪。浏览记录、Cookie、书签和设置都只保存在这台设备上。检查更新时只会向 itch.io 查询最新的版本号。你访问的网站有它们自己的隐私政策。",
-            "This app does not collect or upload any personal data, and has no ads or analytics. History, cookies, bookmarks and settings stay on this device. Update checks only ask itch.io for the latest version number. Websites you visit have their own privacy policies.",
+            "本 App 不蒐集、不上傳任何個人資料，也沒有廣告或分析追蹤。瀏覽紀錄、Cookie、書籤與設定都只存在這台裝置上。檢查更新時只會向 GitHub 查詢最新版本的公開資訊。你造訪的網站有它們自己的隱私政策。",
+            "本应用不收集、不上传任何个人数据，也没有广告或分析追踪。浏览记录、Cookie、书签和设置都只保存在这台设备上。检查更新时只会向 GitHub 查询最新版本的公开信息。你访问的网站有它们自己的隐私政策。",
+            "This app does not collect or upload any personal data, and has no ads or analytics. History, cookies, bookmarks and settings stay on this device. Update checks only ask GitHub for public information about the latest release. Websites you visit have their own privacy policies.",
         )))
 
         val lic = section(L.t("開放原始碼授權", "开源许可", "Open-source licenses"))
@@ -2344,6 +2589,19 @@ class BrowserUi(
             row(lic, "info", n, L.t("授權全文", "许可全文", "Full license text"), chevron = true) { openUrl(base + p) }
         }
         Motion.stagger(listBox)
+    }
+
+    /** 打開更新視窗；這次執行還沒查過（App 重開後）就先查一次。 */
+    private fun openUpdate() {
+        if (UpdateChecker.release != null) { showUpdateDialog(); return }
+        flash(L.t("檢查中…", "检查中…", "Checking…"))
+        UpdateChecker.check(force = true) { r ->
+            when (r) {
+                true -> showUpdateDialog()
+                false -> { flash(L.t("已是最新版本", "已是最新版本", "You're up to date")); if (panel.visibility == View.VISIBLE && listMode == ListMode.HOME) showHome() }
+                null -> flash(L.t("無法檢查更新，請確認網路連線", "无法检查更新，请确认网络连接", "Couldn't check — please check your connection"))
+            }
+        }
     }
 
     private fun openUrl(url: String) {

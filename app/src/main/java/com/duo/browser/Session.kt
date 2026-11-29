@@ -470,6 +470,8 @@ object Session {
             val u = BrowserUi(info, control, editor, sideHost = th)
             ui = u; uiInfo = info; uiControl = control; uiEditor = editor
             browser?.let { u.onUrl(it.tab.url.ifBlank { it.web.url }) }
+            // 從「安裝不明應用程式」設定頁回來（上屏被蓋住過，介面重建了）：已經允許就直接接著安裝
+            main.postDelayed({ UpdateChecker.resumePendingInstall() }, 600)
             // 第一次使用：顯示教學（等畫面穩定一下再開）
             if (!prefs.tutorialDone && !tutorialShown) {
                 tutorialShown = true

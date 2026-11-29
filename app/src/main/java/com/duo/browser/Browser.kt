@@ -503,7 +503,14 @@ class Browser {
                         if (tabs.contains(t)) t.web.loadUrl(viewer) // 在同一個分頁開啟，按返回可回到原本的網頁
                     }
                 }
-            } else openExternal(Uri.parse(url))
+            } else {
+                // 其他檔案：App 自己下載到「下載」資料夾（以前是丟給預設瀏覽器，會跳出 Edge 之類的 App）
+                val cookies = if (t.incognito) WebViewCompat.getProfile(t.web).cookieManager else CookieManager.getInstance()
+                if (!Downloads.start(url, ua, cd, mime, t.web.url, cookies)) {
+                    if (scheme == "blob") Session.ui?.flash(L.t("這個檔案無法下載", "这个文件无法下载", "This file can't be downloaded"))
+                    else openExternal(Uri.parse(url))
+                }
+            }
         }
     }
 
