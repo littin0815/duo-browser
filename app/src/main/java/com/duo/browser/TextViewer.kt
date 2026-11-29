@@ -285,7 +285,9 @@ object TextViewer {
                 i = end
             }
         }
-        sb.append("</main><script>(function(){var $=function(i){return document.getElementById(i)},fs=19;" +
+        // 頁面自己的程式加 nonce：檔案內容就算被注入 onxxx= 屬性或 <script>，也不會執行（CSP 擋 inline）
+        val nonce = java.util.UUID.randomUUID().toString().replace("-", "")
+        sb.append("</main><script nonce='").append(nonce).append("'>(function(){var $=function(i){return document.getElementById(i)},fs=19;" +
             "try{fs=parseInt(localStorage.getItem('duoTextFs'))||19}catch(e){}" +
             "function set(v){fs=Math.max(12,Math.min(44,v));document.body.style.setProperty('--fs',fs+'px');$('sv').textContent=fs;" +
             "try{localStorage.setItem('duoTextFs',fs)}catch(e){}}" +
@@ -297,10 +299,12 @@ object TextViewer {
             "addEventListener('scroll',function(){show(false)},{passive:true});" +
             "$('f').onclick=function(){document.body.classList.toggle('mono')};})();</script></body></html>")
         // 文字內容一律跳脫，不會被當成網頁執行。不限制連線：網頁翻譯這類使用者腳本要連到翻譯服務。
-        // 只擋掉用不到又可能被濫用的：外掛物件、改寫 <base>、送出表單
+        // script-src：inline 程式只有帶 nonce 的（頁面自己的）能跑；外部 https 腳本放行（翻譯腳本可能會載入自己的程式）。
+        // 另外擋掉用不到又可能被濫用的：外掛物件、改寫 <base>、送出表單
         val headers = mapOf(
             "Cache-Control" to "no-store",
-            "Content-Security-Policy" to "object-src 'none'; base-uri 'none'; form-action 'none'",
+            "Content-Security-Policy" to "script-src 'nonce-$nonce' https: blob: 'unsafe-eval'; " +
+                "object-src 'none'; base-uri 'none'; form-action 'none'",
         )
         return WebResourceResponse("text/html", "utf-8", 200, "OK", headers, ByteArrayInputStream(sb.toString().toByteArray()))
     }

@@ -193,6 +193,10 @@ object UserScripts {
     fun install(s: Script, code: String, onDone: (String?) -> Unit) {
         pool.execute {
             val err = try {
+                // @require／@resource 會變成在所有符合的網站執行的程式：只接受 https，明文 http 可能在公共 Wi-Fi 被掉包
+                (s.requires + s.resources.values).firstOrNull { !it.trim().lowercase().startsWith("https://") }?.let {
+                    throw IllegalStateException(L.t("只接受 https 網址：", "只接受 https 网址：", "Only https URLs are allowed: ") + it)
+                }
                 val req = StringBuilder()
                 s.requires.forEach { u -> req.append(fetch(u).toString(Charsets.UTF_8)).append("\n;\n") }
                 val res = JSONObject()
@@ -498,32 +502,56 @@ object UserScripts {
                     val scheme = Uri.parse(url).scheme?.lowercase()
                     if (scheme != "http" && scheme != "https") throw IllegalArgumentException("unsupported URL")
                     var method = r.optString("method", "GET").ifBlank { "GET" }
-                    val c = URL(url).openConnection() as HttpURLConnection
-                    running[reqId] = c
                     val timeout = r.optInt("timeout", 0).let { if (it > 0) it else 30000 }
-                    c.connectTimeout = timeout; c.readTimeout = timeout
-                    c.instanceFollowRedirects = true
-                    if (method == "PATCH") { c.setRequestProperty("X-HTTP-Method-Override", "PATCH"); method = "POST" }
-                    c.requestMethod = method
-                    var hasUa = false
-                    r.optJSONObject("headers")?.let { h ->
-                        h.keys().forEach { k ->
-                            if (k.equals("user-agent", true)) hasUa = true
-                            c.setRequestProperty(k, h.getString(k))
-                        }
-                    }
-                    if (!hasUa) c.setRequestProperty("User-Agent", ua)
+                    val userHeaders = r.optJSONObject("headers")
                     val anonymous = r.optBoolean("anonymous", false)
-                    if (!anonymous && c.getRequestProperty("Cookie") == null) {
-                        CookieManager.getInstance().getCookie(url)?.let { c.setRequestProperty("Cookie", it) }
-                    }
-                    if (!r.isNull("data") && method != "GET" && method != "HEAD") {
-                        val body = r.getString("data").toByteArray(Charsets.UTF_8)
-                        if (c.getRequestProperty("Content-Type") == null)
-                            c.setRequestProperty("Content-Type", "text/plain;charset=UTF-8")
-                        c.doOutput = true
-                        c.setFixedLengthStreamingMode(body.size)
-                        c.outputStream.use { it.write(body) }
+                    var body: ByteArray? = if (!r.isNull("data") && method != "GET" && method != "HEAD")
+                        r.getString("data").toByteArray(Charsets.UTF_8) else null
+                    // 自己跟隨轉址：每一跳只帶「那個網址自己的」Cookie。系統自動轉址會把手動加的 Cookie 標頭
+                    // 原封不動送到別的網站（A 網站的登入 Cookie 會被轉址目標 B 拿到）。
+                    val origHost = URL(url).host
+                    var target = URL(url)
+                    var crossSite = false
+                    var hops = 0
+                    var c: HttpURLConnection
+                    while (true) {
+                        c = target.openConnection() as HttpURLConnection
+                        running[reqId] = c
+                        c.connectTimeout = timeout; c.readTimeout = timeout
+                        c.instanceFollowRedirects = false
+                        var m = method
+                        if (m == "PATCH") { c.setRequestProperty("X-HTTP-Method-Override", "PATCH"); m = "POST" }
+                        c.requestMethod = m
+                        var hasUa = false
+                        userHeaders?.keys()?.forEach { k ->
+                            if (k.equals("user-agent", true)) hasUa = true
+                            // 腳本自己指定的 Cookie／Authorization 只給原本的網站，轉址到別的網站就不帶
+                            val secret = k.equals("cookie", true) || k.equals("authorization", true)
+                            if (!(crossSite && secret)) c.setRequestProperty(k, userHeaders.getString(k))
+                        }
+                        if (!hasUa) c.setRequestProperty("User-Agent", ua)
+                        if (!anonymous && c.getRequestProperty("Cookie") == null) {
+                            CookieManager.getInstance().getCookie(target.toString())?.let { c.setRequestProperty("Cookie", it) }
+                        }
+                        body?.let { b ->
+                            if (c.getRequestProperty("Content-Type") == null)
+                                c.setRequestProperty("Content-Type", "text/plain;charset=UTF-8")
+                            c.doOutput = true
+                            c.setFixedLengthStreamingMode(b.size)
+                            c.outputStream.use { it.write(b) }
+                        }
+                        val code0 = c.responseCode
+                        val loc = if (code0 in 300..399 && code0 != 304 && hops < 8) c.getHeaderField("Location") else null
+                        val next = loc?.let { try { URL(target, it) } catch (_: Exception) { null } }
+                        if (next == null || (next.protocol != "http" && next.protocol != "https")) break
+                        // 這一跳的 Set-Cookie 存給這一跳的網址
+                        if (!anonymous) c.headerFields["Set-Cookie"]?.forEach { CookieManager.getInstance().setCookie(target.toString(), it) }
+                        // 301／302／303 之後改用 GET、不再送內容（和瀏覽器一樣）；307／308 原樣重送
+                        if (code0 in 301..303 && method != "HEAD") { method = "GET"; body = null }
+                        if (next.host != origHost) crossSite = true
+                        c.disconnect()
+                        target = next
+                        hops++
                     }
                     val code = c.responseCode
                     val stream = if (code >= 400) c.errorStream else c.inputStream

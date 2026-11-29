@@ -22,8 +22,8 @@ android {
         // 刻意停在 35：targetSdk 36 會強制啟用預測式返回，實體 B 鍵/返回鍵就收不到 KEYCODE_BACK
         // （在 itch.io 自行發行，不受 Google Play 的 targetSdk 規定限制）
         targetSdk = 35
-        versionCode = 220
-        versionName = "2.2.0"
+        versionCode = 230
+        versionName = "2.3.0"
     }
 
     signingConfigs {
@@ -46,8 +46,14 @@ android {
         release {
             isMinifyEnabled = false
             isDebuggable = false
-            signingConfig = if (releaseProps.isNotEmpty()) signingConfigs.getByName("release")
-            else signingConfigs.getByName("debug")
+            // 沒有正式金鑰就不准建正式版：用 debug 金鑰簽的 APK 發出去，所有人的 App 內更新都會因簽章不符而失敗
+            if (releaseProps.isEmpty()) {
+                gradle.taskGraph.whenReady {
+                    if (allTasks.any { it.name.contains("Release") && it.project == project })
+                        throw GradleException("缺少 release/keystore.properties，無法建置正式版（不會改用 debug 金鑰）")
+                }
+            }
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 

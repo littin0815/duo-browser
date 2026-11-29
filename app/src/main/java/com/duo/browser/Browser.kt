@@ -315,6 +315,9 @@ class Browser {
             // 預設全部擋掉，B 站留言的大圖檢視器用 http 網址載入原圖，會顯示「The image cannot be loaded」
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             textZoom = prefs.textZoom
+            // 網頁不需要直接讀本機檔案或其他 App 的 content://（本機 PDF／文字檔都先複製再經 appassets 提供）
+            allowFileAccess = false
+            allowContentAccess = false
         }
         applyUa(w, t.desktop)
         // 無痕分頁的 Cookie 在自己的設定檔裡

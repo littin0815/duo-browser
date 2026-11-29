@@ -265,7 +265,8 @@ object Markdown {
         s = image.replace(s) { m ->
             val url = safeUrl(m.groupValues[2], image = true)
             if (url == null) m.value
-            else hold("<img src='$url' alt='${m.groupValues[1]}' loading=lazy referrerpolicy=no-referrer>")
+            // alt 是屬性：拿掉保護片段的佔位符（還原後的 HTML 絕不能進屬性）
+            else hold("<img src='$url' alt='${m.groupValues[1].replace(HOLD, "")}' loading=lazy referrerpolicy=no-referrer>")
         }
         s = link.replace(s) { m ->
             val url = safeUrl(m.groupValues[2], image = false)
@@ -283,16 +284,20 @@ object Markdown {
         s = strike.replace(s) { "<del>" + it.groupValues[1] + "</del>" }
         // 還原保護的片段（可能有巢狀，重複幾次）
         repeat(3) {
-            s = Regex("\u0000(\\d+)\u0000").replace(s) { holds[it.groupValues[1].toInt()] }
+            s = HOLD.replace(s) { holds[it.groupValues[1].toInt()] }
         }
         return s
     }
+
+    private val HOLD = Regex("\u0000(\\d+)\u0000")
 
     /**
      * 網址檢查（傳進來的已經是跳脫過的文字，可以直接放進屬性）。
      * 只放行 http／https（圖片）或 http／https／mailto／#錨點（連結）。
      */
     private fun safeUrl(escapedUrl: String, image: Boolean): String? {
+        // 網址裡夾著前面規則產生的 HTML（佔位符）：還原後會把引號帶進屬性、造成屬性注入，一律不當連結
+        if (escapedUrl.contains('\u0000')) return null
         val plain = escapedUrl.replace("&amp;", "&").replace("&#39;", "'").replace("&quot;", "\"").trim()
         val lower = plain.lowercase()
         val ok = lower.startsWith("https://") || lower.startsWith("http://") ||
