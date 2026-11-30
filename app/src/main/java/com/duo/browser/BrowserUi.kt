@@ -1056,15 +1056,19 @@ class BrowserUi(
         }
         val cw = dp(248)
         scrim.addView(card, FrameLayout.LayoutParams(cw, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
-        bottom.overlay.addView(scrim, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        // 放在按的那個螢幕、按的位置旁邊（以前一律放下屏，按在上屏時選單會跑到另一個螢幕）
+        val eng = Session.engine
+        val onTop = vx >= 0f && !eng.topRegion.isEmpty && eng.topRegion.contains(vx, vy) ||
+            eng.bottomRegion.isEmpty && !eng.topRegion.isEmpty
+        val host = if (onTop) top else bottom
+        val reg = if (onTop) eng.topRegion else eng.bottomRegion
+        host.overlay.addView(scrim, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         linkSheet = scrim; linkCard = card
         menuBtn.visibility = View.GONE
-        // 放在按的位置旁邊（下屏座標）；按在上屏的連結就放在下屏最上面、同一個橫向位置
         card.visibility = View.INVISIBLE
         card.post {
             val W = scrim.width.toFloat(); val H = scrim.height.toFloat()
             val ch = card.height.toFloat(); val m = dp(10).toFloat()
-            val reg = Session.engine.bottomRegion
             var x = (W - cw) / 2f; var y = (H - ch) / 2f
             if (vx >= 0f && reg.width() > 0f && reg.height() > 0f) {
                 val px = (vx - reg.left) * W / reg.width()

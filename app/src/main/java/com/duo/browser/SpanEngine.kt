@@ -561,11 +561,23 @@ class SpanEngine {
         val m = Matrix()
         m.setScale(v.region.width() / v.width, v.region.height() / v.height)
         m.postTranslate(v.region.left, v.region.top)
-        val e2 = MotionEvent.obtain(ev)
+        // 滑鼠：WebView 不把滑鼠的 DOWN/UP 當點擊（它等的是另外送的 BUTTON_PRESS），
+        // 這裡改成手指觸控再送，點擊、拖動捲動、長按選單就都和手指一樣
+        val e2 = if (ev.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) asFinger(ev) else MotionEvent.obtain(ev)
         e2.transform(m)
         // 長按連結時已經開了選單：這次觸控剩下的部分不送給網頁（不然放開時會變成點擊）
         if (lpSwallow) {
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) { lpSwallow = false; touchOwner = null }
+            e2.recycle()
+            return
+        }
+        // 滑鼠右鍵：直接開連結／圖片選單（和長按一樣），這次按鍵不送給網頁
+        if (action == MotionEvent.ACTION_DOWN && ev.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE &&
+            ev.buttonState and MotionEvent.BUTTON_PRIMARY == 0 && ev.buttonState and MotionEvent.BUTTON_SECONDARY != 0
+        ) {
+            cancelLongPress()
+            lpSwallow = true
+            Session.browser?.linkAt(e2.x, e2.y) { }
             e2.recycle()
             return
         }
@@ -603,6 +615,41 @@ class SpanEngine {
         root.dispatchTouchEvent(e2)
         e2.recycle()
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) touchOwner = null
+    }
+
+    private fun asFinger(ev: MotionEvent): MotionEvent {
+        val n = ev.pointerCount
+        val props = Array(n) { i ->
+            MotionEvent.PointerProperties().also { ev.getPointerProperties(i, it); it.toolType = MotionEvent.TOOL_TYPE_FINGER }
+        }
+        val coords = Array(n) { i -> MotionEvent.PointerCoords().also { ev.getPointerCoords(i, it) } }
+        return MotionEvent.obtain(
+            ev.downTime, ev.eventTime, ev.action, n, props, coords, ev.metaState, 0,
+            ev.xPrecision, ev.yPrecision, ev.deviceId, ev.edgeFlags, InputDevice.SOURCE_TOUCHSCREEN, ev.flags
+        )
+    }
+
+    /** 外接滑鼠的滾輪和移動（不會走 onTouchEvent）：換算成網頁座標後當成游標位置捲動／hover。 */
+    fun onScreenGeneric(v: ScreenView, ev: MotionEvent): Boolean {
+        if (!ev.isFromSource(InputDevice.SOURCE_CLASS_POINTER) || webRoot == null) return false
+        if (v.width == 0 || v.region.isEmpty) return false
+        val action = ev.actionMasked
+        // 滑鼠按鈕事件已經在 onScreenTouch 處理：吃掉，免得右鍵被系統當成「返回」
+        if (action == MotionEvent.ACTION_BUTTON_PRESS || action == MotionEvent.ACTION_BUTTON_RELEASE) return true
+        if (action != MotionEvent.ACTION_SCROLL && action != MotionEvent.ACTION_HOVER_MOVE &&
+            action != MotionEvent.ACTION_HOVER_ENTER) return false
+        cursorX = v.region.left + ev.x * v.region.width() / v.width
+        cursorY = v.region.top + ev.y * v.region.height() / v.height
+        if (cursorVisible) {
+            // 系統已經畫了滑鼠游標，不用再畫手把游標
+            cursorVisible = false
+            Session.invalidateScreens()
+        }
+        if (action == MotionEvent.ACTION_SCROLL) {
+            wheel(ev.getAxisValue(MotionEvent.AXIS_HSCROLL), ev.getAxisValue(MotionEvent.AXIS_VSCROLL))
+            Session.invalidateScreens()
+        } else hover()
+        return true
     }
 
     // ---------------- 手把游標 ----------------

@@ -86,6 +86,9 @@ class ScreenView(ctx: Context) : View(ctx) {
         return true
     }
 
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean =
+        engine?.onScreenGeneric(this, event) == true || super.onGenericMotionEvent(event)
+
     private val logoDst = RectF()
 
     private fun drawLogo(canvas: Canvas) {
