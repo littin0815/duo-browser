@@ -2217,6 +2217,17 @@ class BrowserUi(
         }
         row(dual, "hinge", L.t("上下螢幕間距", "上下屏幕间距", "Gap between screens"),
             L.t("讓跨過轉軸的內容接得起來", "让跨过转轴的内容接得起来", "Line content up across the hinge"), chevron = true) { showGapBar() }
+        if (Session.isThor) {
+            val pushUp = ToggleView(ctx, p.pageEndPushUp)
+            row(dual, "up", L.t("頁尾繼續上推", "页尾继续上推", "Push up at page end"),
+                L.t("捲到底後繼續捲，把下屏的內容移到上屏", "滚到底后继续滚动，把下屏的内容移到上屏",
+                    "Keep scrolling at the end to move content from the bottom screen to the top"), trailing = pushUp) {
+                val enabled = !p.pageEndPushUp
+                p.pageEndPushUp = enabled
+                pushUp.animateTo(enabled)
+                if (!enabled) Session.engine.resetPagePushUp()
+            }
+        }
         val sideHeaderAnchor = toggleRow(dual, "sidebar", L.t("上屏側邊工具列", "上屏侧边工具栏", "Top-screen side toolbar"),
             L.t("放在上屏左邊，網頁左緣在下屏不會被裁掉", "放在上屏左边，网页左缘在下屏不会被裁掉", "Keeps the page's left edge visible on the bottom screen"), p.sideBar) {
             p.sideBar = !p.sideBar
@@ -2721,7 +2732,10 @@ class BrowserUi(
                 }
                 val tips = card()
                 row(tips, "up", L.t("把網頁往上推", "把网页往上推", "Push the page up"),
-                    L.t("捲到底後繼續往下捲，被轉軸切到的內容會移到上屏", "滚到底后继续往下滚，被转轴切到的内容会移到上屏",
+                    if (Session.isThor && !Session.prefs.pageEndPushUp) L.t(
+                        "在上屏往上滑，可把無法捲動的頁面從轉軸移開", "在上屏向上滑，可把无法滚动的页面从转轴移开",
+                        "Swipe up on the top screen to move a fixed page away from the hinge")
+                    else L.t("捲到底後繼續往下捲，被轉軸切到的內容會移到上屏", "滚到底后继续往下滚，被转轴切到的内容会移到上屏",
                         "At the end of a page, keep scrolling to move content split by the hinge to the top screen"))
                 row(tips, "hinge", L.t("下屏顯示模式", "下屏显示模式", "Bottom screen mode"), bottomModeTip())
             }

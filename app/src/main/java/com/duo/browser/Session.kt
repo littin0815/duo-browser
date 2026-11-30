@@ -43,7 +43,7 @@ object Session {
     private const val THOR_SCREEN_MODE = "dual_screen_display_mode"
     private const val THOR_TOP_ONLY = 1
     private const val THOR_BOTTOM_ONLY = 2
-    private val isThor = Build.MODEL.startsWith("AYN Thor", ignoreCase = true)
+    val isThor = Build.MODEL.startsWith("AYN Thor", ignoreCase = true)
 
     lateinit var app: Context
         private set
