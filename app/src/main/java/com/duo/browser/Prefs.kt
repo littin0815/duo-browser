@@ -45,6 +45,11 @@ class Prefs(ctx: Context) {
         get() = sp.getBoolean("bottomCrop", false)
         set(v) = sp.edit().putBoolean("bottomCrop", v).apply()
 
+    /** Thor 上可捲動的網頁在捲到底後是否繼續上推。 */
+    var pageEndPushUp: Boolean
+        get() = sp.getBoolean("pageEndPushUp", false)
+        set(v) = sp.edit().putBoolean("pageEndPushUp", v).apply()
+
     /** 放大裁切的比例（下屏 1 像素 = 上屏幾個像素）；0 = 自動（依面板實際規格）。 */
     var cropScale: Float
         get() = sp.getFloat("cropScale", 0f)

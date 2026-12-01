@@ -272,9 +272,11 @@ class SpanEngine {
     private val maxShift: Float get() = if (mode == Mode.DUAL && !pseudoFs) (bottomVirtH + gap).toFloat() else 0f
 
     fun resetShift() {
-        setShift(0f)
+        resetPagePushUp()
         setHShift(0f)
     }
+
+    fun resetPagePushUp() = setShift(0f)
 
     private fun setShift(s: Float) {
         val v = s.coerceIn(0f, maxShift)
@@ -382,12 +384,19 @@ class SpanEngine {
         }
     }
 
-    /** 手指移動 d（虛擬顯示器座標，負值=往上滑=往下捲）。回傳是否用掉了這段移動。 */
+    private fun canPushPageUp(screenY: Float): Boolean {
+        val w = currentWeb() ?: return false
+        if (w.canScrollVertically(1)) return false
+        if (!Session.isThor || Session.prefs.pageEndPushUp) return true
+        // Thor 預設只允許從上屏移開無法捲動的固定頁面。
+        return !viewerOnTop && screenY < topH && !w.canScrollVertically(-1)
+    }
+
+    /** 手指移動 d（虛擬顯示器座標，負值=往上滑=往下捲）。 */
     private fun shiftByDrag(d: Float) {
         if (mode != Mode.DUAL || d == 0f) return
-        val w = currentWeb() ?: return
         if (d < 0f) {
-            if (!w.canScrollVertically(1) && !innerScrollable) setShift(shift - d)
+            if (!innerScrollable && canPushPageUp(touchStartY)) setShift(shift - d)
         } else if (shift > 0f) {
             setShift(shift - d)
         }
@@ -743,14 +752,11 @@ class SpanEngine {
                 setShift(shift - step)
                 return
             }
-            if (v < 0f) {
-                val w = currentWeb()
-                if (w != null && !w.canScrollVertically(1)) {
-                    checkInnerScrollable(cursorX, cursorY)
-                    if (!innerScrollable) {
-                        setShift(shift + step)
-                        return
-                    }
+            if (v < 0f && canPushPageUp(cursorY)) {
+                checkInnerScrollable(cursorX, cursorY)
+                if (!innerScrollable) {
+                    setShift(shift + step)
+                    return
                 }
             }
         }
