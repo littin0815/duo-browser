@@ -967,6 +967,23 @@ class Browser {
     };
     setInterval(imtFix, 1000);
 
+    // B 站播放器的控制列（播放、時間、畫質、倍速、音量、全螢幕…）一樣太小：和 YouTube 一樣放大 1.5 倍。
+    // 寬度先除以 1.5 再放大，剛好佔滿播放器寬度（放不下的按鈕 B 站會自己收起來）；
+    // 控制列出現時 CC 字幕多往上移，不會被放大的控制列蓋住
+    if (/(^|\.)bilibili\.com$/.test(location.hostname)) {
+      var biliBig = function(){
+        if (document.getElementById('duo-bili-big')) return;
+        var root = document.head || document.documentElement;
+        if (!root) { setTimeout(biliBig, 50); return; }
+        var s = document.createElement('style'); s.id = 'duo-bili-big';
+        s.textContent = '.bpx-player-container .bpx-player-control-entity{transform:scale(1.5)!important;transform-origin:left bottom!important;width:calc(100% / 1.5)!important}' +
+          '.bpx-player-container:not(.bpx-state-no-cursor) .bili-subtitle-x-subtitle-panel-position{transform:translateY(-20px)}';
+        root.appendChild(s);
+      };
+      biliBig();
+      document.addEventListener('DOMContentLoaded', biliBig);
+    }
+
     // 電腦版 YouTube 整個縮小顯示，播放器底下的控制列（播放、音量、設定、全螢幕…）太小：放大 1.5 倍。
     // 寬度先減半再放大，剛好佔滿播放器寬度；字幕在控制列出現時多往上移，不會被蓋住。
     // 放大後放不下：拿掉用不到的「自動播放」開關、劇院模式、迷你播放器、投放按鈕，時間才不會被擠掉
@@ -1483,16 +1500,17 @@ class Browser {
       wasHidden = true;
       var p = parked; parked = [];
       p.forEach(showLayer);
-      // 藏起來的分頁 WebView 會自己暫停影片、釋放解碼器；切回來時重建的解碼器有時不再出畫面（時間在走、畫面停住），
-      // YouTube 還會把這次暫停當成使用者按了暫停。藏之前在播的影片：沒在播就繼續播，再原地跳一下讓畫面出來
+      // 切回來時不自動播放：藏之前在播的影片維持暫停，等使用者自己按播放
+      // （按下播放時下面的 'playing' 會換畫面層並捲動一下，卡住的畫面一樣會恢復）。
+      // 原地跳一下，讓暫停的畫面重新畫出來，不會是黑的或舊的
       p.forEach(function(v){
         if (!v.__duoWasPlaying) return;
         v.__duoWasPlaying = false;
-        var self = v.__duoSelfPause; v.__duoSelfPause = false;
+        v.__duoSelfPause = false;
         setTimeout(function(){
-          if (v.paused && !v.ended) v.play().then(function(){ if (!self) setTimeout(function(){ kick(v); }, 300); }).catch(function(){});
-          else if (!self) kick(v);
-        }, self ? 50 : 300);
+          if (!v.paused) v.pause();
+          kick(v);
+        }, 300);
       });
       // 沒經過 __duoHide 的（例如舊版本或被系統暫停過）：正在播的影片也換一個新的畫面層
       vids().forEach(function(v){ if (!v.paused && p.indexOf(v) < 0) relayer(v); });
