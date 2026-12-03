@@ -949,15 +949,49 @@ class BrowserUi(
         }
     }
 
+    private var reopenPending: Runnable? = null
+
+    private fun scheduleReopen(open: () -> Unit) {
+        reopenPending?.let { editField.removeCallbacks(it) }
+        val r = Runnable { reopenPending = null; open() }
+        reopenPending = r
+        editField.postDelayed(r, 300)
+    }
+
     fun showEditor(value: String, type: String, hint: String, multiline: Boolean, selStart: Int = -1, selEnd: Int = -1) {
         val now = android.os.SystemClock.uptimeMillis()
-        if (editPanel.visibility == View.VISIBLE && now - editorOpenedAt < 600) {
+        if (editPanel.visibility == View.VISIBLE && now - editorOpenedAt < 600 &&
+            (promptSubmit != null || editField.text.toString() == value)
+        ) {
             // focusin + click 連發：點擊時網頁才把游標放到點的位置，只更新游標
-            if (promptSubmit == null && editField.text.toString() == value) placeCaret(selStart, selEnd)
+            // （內容不一樣時照下面重新設定：網頁換了輸入框或清空了內容）
+            if (promptSubmit == null && selStart >= 0) {
+                editField.clearComposingText()
+                placeCaret(selStart, selEnd)
+                restartIme()
+                syncWebCaret()
+            }
+            return
+        }
+        // 打字框還開著、鍵盤卻被收起了（按返回或鍵盤的收起鍵）：直接再叫鍵盤叫不出來，
+        // 先照正常流程收起打字框，等一下再重新打開（馬上打開鍵盤一樣叫不出來）
+        if (editPanel.visibility == View.VISIBLE && promptSubmit == null &&
+            !(Build.VERSION.SDK_INT >= 30 && editField.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == true)
+        ) {
+            closeEditor(blur = false)
+            scheduleReopen { showEditor(value, type, hint, multiline, selStart, selEnd) }
+            return
+        }
+        // 等待重新打開的這段時間，網頁又回報同一個框（focusin + click 連發）：只更新要打開的內容
+        if (reopenPending != null) {
+            scheduleReopen { showEditor(value, type, hint, multiline, selStart, selEnd) }
             return
         }
         editorOpenedAt = now
         promptSubmit = null
+        // 要在改 inputType／單行設定之前就擋住：這些設定會在內部重設一次文字，
+        // 觸發 TextWatcher，把打字框裡「上一個輸入框的字」送進新的輸入框
+        suppressWatcher = true
         panel.visibility = View.GONE
         setEditorHidden(true)
         val title = L.t("網頁輸入", "网页输入", "Web input")
@@ -978,14 +1012,33 @@ class BrowserUi(
         editField.maxLines = 1
         // NO_EXTRACT_UI：下屏是橫的，鍵盤預設會改成全螢幕的白色打字框，蓋住整個下屏
         editField.imeOptions = EditorInfo.IME_ACTION_SEND or EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
-        suppressWatcher = true
+        editField.clearComposingText()
         editField.setText(value)
         if (selStart >= 0) placeCaret(selStart, selEnd) else editField.setSelection(editField.text.length)
         suppressWatcher = false
+        // 換了輸入框（或同一個框、內容被網頁清空）：輸入法要重新開始。
+        // 不然輸入法還記著上一個框「正在組的字」，按下一個鍵就把舊的字整串連同新字一起送出來
+        restartIme()
         editPanel.visibility = View.VISIBLE
         editPanel.alpha = 1f; editPanel.translationY = 0f
         // 打字框是看不見的，選單鈕照常顯示
         focusEditor()
+        if (selStart >= 0) syncWebCaret()
+    }
+
+    /**
+     * 鍵盤打開、網頁失去焦點時，網頁上的游標會被畫回最前面（實際打字的位置是對的）：
+     * 等一下再把網頁上的游標放回打字框的游標位置，看到的游標才和打字位置一致。
+     */
+    private val webCaretSync = Runnable {
+        if (editPanel.visibility == View.VISIBLE && promptSubmit == null)
+            Session.browser?.setEditCaret(editField.selectionStart, editField.selectionEnd)
+    }
+
+    private fun syncWebCaret() {
+        editField.removeCallbacks(webCaretSync)
+        editField.postDelayed(webCaretSync, 150)
+        editField.postDelayed(webCaretSync, 450)
     }
 
     // ---------------- 長按連結／圖片的選單 ----------------
@@ -1358,6 +1411,7 @@ class BrowserUi(
 
     /** 網頁輸入框失去焦點或換頁：收起幫網頁打字的（看不見的）輸入框。 */
     fun onWebBlur() {
+        reopenPending?.let { editField.removeCallbacks(it); reopenPending = null }
         if (editPanel.visibility == View.VISIBLE && promptSubmit == null &&
             android.os.SystemClock.uptimeMillis() - editorOpenedAt > 500) closeEditor(blur = false)
     }
@@ -1482,6 +1536,10 @@ class BrowserUi(
         val wasPrompt = promptSubmit != null
         promptSubmit = null
         if (wasPrompt) fadeOutGhost(editPanel)
+        // 收起時結束組字，下次打開（換到別的輸入框）不會帶著這次的字
+        suppressWatcher = true
+        editField.clearComposingText()
+        suppressWatcher = false
         editPanel.visibility = View.GONE
         if (panel.visibility != View.VISIBLE) showMenuBtn()
         hideIme()
@@ -2796,6 +2854,11 @@ class BrowserUi(
             v.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == true
         v.post { attempt() }
         listOf(250L, 600L, 1200L).forEach { d -> v.postDelayed({ if (!shown()) attempt() }, d) }
+    }
+
+    /** 讓輸入法丟掉組字中的內容、重新讀取打字框的文字和游標位置。 */
+    private fun restartIme() {
+        editField.context.getSystemService(InputMethodManager::class.java)?.restartInput(editField)
     }
 
     private fun hideIme() {

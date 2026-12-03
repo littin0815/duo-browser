@@ -274,6 +274,7 @@ class SpanEngine {
     fun resetShift() {
         resetPagePushUp()
         setHShift(0f)
+        resetBottomZoom()
     }
 
     fun resetPagePushUp() = setShift(0f)
@@ -567,9 +568,16 @@ class SpanEngine {
             }
         }
         if (touchOwner !== v) return
+        // 影片全螢幕時在下屏兩指縮放：App 自己放大下屏（放大鏡），不交給網頁縮放。
+        // 網頁一縮放，固定在上屏的影片就會跟著放大／移動，修正又總是慢一兩格而閃爍
+        if (pinchView === v || (action == MotionEvent.ACTION_POINTER_DOWN && canMagnify(v))) {
+            onPinch(v, ev, root)
+            return
+        }
+        val vr = v.viewRegion
         val m = Matrix()
-        m.setScale(v.region.width() / v.width, v.region.height() / v.height)
-        m.postTranslate(v.region.left, v.region.top)
+        m.setScale(vr.width() / v.width, vr.height() / v.height)
+        m.postTranslate(vr.left, vr.top)
         // 滑鼠：WebView 不把滑鼠的 DOWN/UP 當點擊（它等的是另外送的 BUTTON_PRESS），
         // 這裡改成手指觸控再送，點擊、拖動捲動、長按選單就都和手指一樣
         val e2 = if (ev.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) asFinger(ev) else MotionEvent.obtain(ev)
@@ -618,12 +626,99 @@ class SpanEngine {
                     if (dragAxis == 1) hShiftByDrag(e2.x - touchStartX)
                 }
             } else if (dragAxis == 1) hShiftByDrag(e2.x - lastTouchX)
+            // 放大鏡放大中：左右拖動 = 移動放大鏡看左右兩邊（上下拖動照常捲網頁）
+            if (dragAxis == 1 && v.zoom > 1f) {
+                v.panBy(-(ev.x - lastScreenX) * vr.width() / v.width, 0f)
+            }
             lastTouchY = e2.y
             lastTouchX = e2.x
         }
+        lastScreenX = ev.x
         root.dispatchTouchEvent(e2)
         e2.recycle()
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) touchOwner = null
+    }
+
+    // ---------------- 下屏放大鏡 ----------------
+
+    private var lastScreenX = 0f
+    /** 正在兩指縮放的螢幕；縮放開始時的手指距離、中心點、放大鏡位置。 */
+    private var pinchView: ScreenView? = null
+    private var zoomView: ScreenView? = null
+    private var pinchSpan = 0f
+    private var pinchFx = 0f
+    private var pinchFy = 0f
+    private var pinchZoom = 1f
+    private val pinchVr = RectF()
+
+    /** 只有影片全螢幕時的下屏用放大鏡；其他時候照常交給網頁縮放。 */
+    private fun canMagnify(v: ScreenView): Boolean =
+        pseudoFs && mode == Mode.DUAL && !viewerOnTop && v.region == bottomRegion
+
+    private fun span(ev: MotionEvent): Float {
+        if (ev.pointerCount < 2) return 0f
+        return kotlin.math.hypot(ev.getX(0) - ev.getX(1), ev.getY(0) - ev.getY(1))
+    }
+
+    private fun startPinch(v: ScreenView, ev: MotionEvent) {
+        pinchSpan = span(ev).coerceAtLeast(1f)
+        pinchFx = (ev.getX(0) + ev.getX(1)) / 2f
+        pinchFy = (ev.getY(0) + ev.getY(1)) / 2f
+        pinchZoom = v.zoom
+        pinchVr.set(v.viewRegion)
+    }
+
+    private fun onPinch(v: ScreenView, ev: MotionEvent, root: View) {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (pinchView == null) {
+                    // 第一根手指已經送給網頁了：送「取消」，網頁不會把它當成點擊或捲動
+                    cancelLongPress()
+                    val now = SystemClock.uptimeMillis()
+                    val c = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, lastTouchX, lastTouchY, 0)
+                    root.dispatchTouchEvent(c)
+                    c.recycle()
+                    pinchView = v
+                    zoomView = v
+                }
+                if (ev.pointerCount >= 2) startPinch(v, ev)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (ev.pointerCount < 2) return
+                val z = (pinchZoom * span(ev) / pinchSpan).coerceIn(1f, ScreenView.MAX_ZOOM)
+                val fx = (ev.getX(0) + ev.getX(1)) / 2f
+                val fy = (ev.getY(0) + ev.getY(1)) / 2f
+                // 一開始兩指中心底下的那一點，縮放／移動後還是在兩指中心底下
+                val px = pinchVr.left + pinchFx * pinchVr.width() / v.width
+                val py = pinchVr.top + pinchFy * pinchVr.height() / v.height
+                val w = v.region.width() / z
+                val h = v.region.height() / z
+                v.setZoom(z, px - fx * w / v.width, py - fy * h / v.height)
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                // 放開一根手指：剩下的手指（如果還有兩根以上）重新當作起點
+                if (ev.pointerCount > 2) {
+                    val idx = ev.actionIndex
+                    val ids = (0 until ev.pointerCount).filter { it != idx }
+                    pinchSpan = kotlin.math.hypot(ev.getX(ids[0]) - ev.getX(ids[1]), ev.getY(ids[0]) - ev.getY(ids[1])).coerceAtLeast(1f)
+                    pinchFx = (ev.getX(ids[0]) + ev.getX(ids[1])) / 2f
+                    pinchFy = (ev.getY(ids[0]) + ev.getY(ids[1])) / 2f
+                    pinchZoom = v.zoom
+                    pinchVr.set(v.viewRegion)
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                pinchView = null
+                touchOwner = null
+                if (v.zoom < 1.05f) v.resetZoom()
+            }
+        }
+    }
+
+    /** 放大鏡恢復成 1 倍（離開全螢幕、開圖片檢視器、換頁時）。 */
+    fun resetBottomZoom() {
+        zoomView?.resetZoom()
+        zoomView = null
     }
 
     private fun asFinger(ev: MotionEvent): MotionEvent {
@@ -647,8 +742,9 @@ class SpanEngine {
         if (action == MotionEvent.ACTION_BUTTON_PRESS || action == MotionEvent.ACTION_BUTTON_RELEASE) return true
         if (action != MotionEvent.ACTION_SCROLL && action != MotionEvent.ACTION_HOVER_MOVE &&
             action != MotionEvent.ACTION_HOVER_ENTER) return false
-        cursorX = v.region.left + ev.x * v.region.width() / v.width
-        cursorY = v.region.top + ev.y * v.region.height() / v.height
+        val vr = v.viewRegion
+        cursorX = vr.left + ev.x * vr.width() / v.width
+        cursorY = vr.top + ev.y * vr.height() / v.height
         if (cursorVisible) {
             // 系統已經畫了滑鼠游標，不用再畫手把游標
             cursorVisible = false

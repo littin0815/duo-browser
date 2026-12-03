@@ -815,6 +815,12 @@ class Browser {
 
     fun submitEdit() = toInput("submit", js = "window.__duoSubmit&&window.__duoSubmit()")
 
+    /** 只把網頁上的游標放到 selStart～selEnd（內容不變）。 */
+    fun setEditCaret(selStart: Int, selEnd: Int) {
+        if (selStart < 0) return
+        toInput("caret", js = "window.__duoCaret&&window.__duoCaret($selStart,$selEnd)", selStart = selStart, selEnd = selEnd)
+    }
+
     /** 等網頁決定的真全螢幕（見 onShowCustomView）。 */
     private var pendingCustom: Pair<View, WebChromeClient.CustomViewCallback>? = null
 
@@ -873,6 +879,12 @@ class Browser {
         fun screenGeom(): String = try { if (isCurrent(t)) Session.engine.screenGeom() else "" } catch (e: Exception) { "" }
 
         /** 網頁決定要不要接手真的全螢幕（見 onShowCustomView）。 */
+        /** 影片全螢幕時在下屏打開圖片檢視器：下屏放大鏡恢復成 1 倍，圖片才在正中間。 */
+        @JavascriptInterface
+        fun bottomViewer() {
+            Session.main.post { if (isCurrent(t)) Session.engine.resetBottomZoom() }
+        }
+
         @JavascriptInterface
         fun fsDecision(take: Boolean) {
             Session.main.post { if (isCurrent(t)) decideCustom(take) }
@@ -1087,6 +1099,8 @@ class Browser {
       var p = g.split(','), ih = __duoIH();
       var top = Math.round(ih * +p[1]), h = Math.round(ih * (+p[2] - +p[1]));
       if (bv && bv.el === el && bv.top === top && bv.h === h) return;
+      // 剛打開檢視器：下屏的放大鏡恢復成 1 倍，圖片才會在下屏正中間
+      if (!bv) { try { DuoBridge.bottomViewer(); } catch (x) {} }
       bv = {el: el, top: top, h: h};
       try { Object.defineProperty(window, 'innerHeight', {get: function(){ return bv ? bv.h : __duoIH(); }, configurable: true}); } catch (x) {}
       var set = {position: 'fixed', top: top + 'px', left: '0', right: 'auto', bottom: 'auto', width: '100vw', height: h + 'px', 'z-index': '2147483647'};
@@ -1133,6 +1147,8 @@ class Browser {
     var ELP = ['fullscreenElement', 'webkitFullscreenElement', 'webkitCurrentFullScreenElement'];
     var BP = ['fullscreen', 'webkitIsFullScreen'];
     function ratio(){ try { return +DuoBridge.fsTopRatio() || 0; } catch (x) { return 0; } }
+    // 固定在上屏的高度：無條件捨去到實體像素（四捨五入會多出一點點，露到下屏最上面）
+    function fsH(){ var d = window.devicePixelRatio || 1; return Math.floor(__duoIH() * r * d) / d; }
     function fire(el){
       ['fullscreenchange', 'webkitfullscreenchange'].forEach(function(n){
         try { (el && el.isConnected ? el : document).dispatchEvent(new Event(n, {bubbles: true})); } catch (x) {}
@@ -1141,7 +1157,7 @@ class Browser {
     }
     function css(e){
       if (e) { r = ratio(); if (!(r > 0 && r < 1)) { exit(); return; } } // 視窗大小變了（例如切換成單屏）
-      var h = Math.round(__duoIH() * r);
+      var h = fsH();
       // 選擇器加重權重：網頁自己也有 !important 的規則（例如 YouTube 的 overflow:visible!important）
       var S = ':root [data-duo-fs][data-duo-fs]';
       st.textContent = S + '{position:fixed!important;left:0!important;top:0!important;right:auto!important;bottom:auto!important;' +
@@ -1151,6 +1167,8 @@ class Browser {
         S + ' video{width:100vw!important;height:' + h + 'px!important;left:0!important;top:0!important;object-fit:contain!important}' +
         S + ' [data-duo-fs-fit][data-duo-fs-fit]{height:' + h + 'px!important;max-height:' + h + 'px!important;min-height:0!important}' +
         ':root [data-duo-fs-anc][data-duo-fs-anc]{z-index:2147483647!important}' +
+        // YouTube 的「電影燈光效果」光暈比播放器大一圈，會露到下屏最上面
+        '#cinematics,#cinematics-container{display:none!important}' +
         '#duo-fs-ph{display:block!important;width:100%;height:' + h + 'px}';
       if (ph) ph.style.height = h + 'px';
       // 重要的幾項也直接寫在元素上（!important）：有的網站（例如 B 站直播）收到 fullscreenchange 後
@@ -1160,7 +1178,21 @@ class Browser {
         'z-index': '2147483647', overflow: 'hidden'});
       extras();
       fit();
+      if (e) counterZoom();
     }
+    // 下屏用兩指放大網頁時，整個網頁（含固定在上屏的影片）都會跟著放大。
+    // 影片反過來縮回去、移回原位（translate 到可見區域的左上角，再縮小 1/放大倍率），上屏畫面就維持不變，
+    // 只有下屏的網頁被放大
+    var vv = window.visualViewport;
+    function counterZoom(){
+      if (!fs || !vv) return;
+      // 相對放大倍率 = 版面寬度 / 目前看得到的寬度（電腦版網頁本來就縮小顯示，vv.scale 不是從 1 開始）
+      var lw = document.documentElement.clientWidth || innerWidth;
+      var s = vv.width > 0 ? lw / vv.width : 1, x = vv.offsetLeft || 0, y = vv.offsetTop || 0;
+      if (Math.abs(s - 1) < 0.001 && Math.abs(x) < 0.5 && Math.abs(y) < 0.5) { pin(fs, {transform: 'none'}); return; }
+      pin(fs, {transform: 'translate(' + x + 'px,' + y + 'px) scale(' + (1 / s) + ')', 'transform-origin': '0 0'});
+    }
+    if (vv) { vv.addEventListener('resize', counterZoom); vv.addEventListener('scroll', counterZoom); }
     // B 站直播：全螢幕時網頁會把右邊的聊天室藏起來（body.fullscreen-fix）：改成把聊天室放滿下屏
     function extras(){
       if (!/(^|\.)live\.bilibili\.com$/.test(location.hostname)) return;
@@ -1194,7 +1226,7 @@ class Browser {
     // 播放器會依新的大小重新排影片；上層元素拉到最上面，網頁其他東西才不會蓋在影片上
     function fit(){
       if (!fs) return;
-      var h = Math.round(__duoIH() * r), n = 0;
+      var h = fsH(), n = 0;
       var list = fs.querySelectorAll('*');
       for (var i = 0; i < list.length && i < 3000; i++) {
         var e = list[i], t = e.tagName;
@@ -1224,7 +1256,8 @@ class Browser {
       (document.head || document.documentElement).appendChild(st);
       css();
       var b = el.getBoundingClientRect();
-      if (Math.abs(b.top) > 2 || Math.abs(b.height - Math.round(__duoIH() * r)) > 4) { cleanup(); return false; } // 上層有 transform 等，固定不了
+      if (Math.abs(b.top) > 2 || Math.abs(b.height - fsH()) > 4) { cleanup(); return false; } // 上層有 transform 等，固定不了
+      counterZoom(); // 網頁已經被放大時進入全螢幕：影片一樣維持上屏原本的大小
       ELP.forEach(function(p){ Object.defineProperty(document, p, {get: function(){ return fs; }, configurable: true}); });
       BP.forEach(function(p){ Object.defineProperty(document, p, {get: function(){ return true; }, configurable: true}); });
       // 網頁按自己的「離開全螢幕」會呼叫 document.exitFullscreen()：假全螢幕期間暫時接過來。
@@ -1551,25 +1584,57 @@ class Browser {
     if (e.isContentEditable) e = host(e);
     if (Date.now() - lastDown > 1500) return; // 只回應使用者的點擊，不理會頁面自動 focus
     window.__duoEl = e;
+    notify(e, caret(e));
+  }
+  // 網頁輸入框的內容（contenteditable 尾端多出來的換行不算）
+  function valOf(e){ return e.isContentEditable ? (e.innerText || '').replace(/\n+$/, '') : (e.value || ''); }
+  // 目前真正取得焦點的元素（穿過網頁元件的 shadow DOM）
+  function deepActive(){
+    var a = document.activeElement;
+    while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
+    if (a && a.isContentEditable) a = host(a);
+    return a;
+  }
+  // 原生打字框上次知道的內容（用來判斷網頁是不是自己換了輸入框或清空了內容）
+  var lastVal = null;
+  // 通知原生：打字框改成這個輸入框的內容與游標位置 c = [起, 迄]
+  function notify(e, c){
+    lastVal = valOf(e);
     var type = e.isContentEditable ? 'contenteditable' : (e.tagName === 'TEXTAREA' ? 'textarea' : (e.getAttribute('type') || 'text').toLowerCase());
     var hint = e.getAttribute('placeholder') || e.getAttribute('aria-label') || e.getAttribute('name') || '';
     var multi = e.isContentEditable || (e.tagName === 'TEXTAREA' && !searchy(e));
     window.__duoSearchy = e.tagName === 'TEXTAREA' && !multi;
     // 游標位置（點在文字中間就從中間開始打，不是一律接在最後面）
-    var c = caret(e);
     if (window.top !== window) {
       // 子框架（iframe）：經由 DuoInput 通知原生，打的字會直接送回這個框架
       hookDI();
-      try { window.DuoInput && DuoInput.postMessage(JSON.stringify({t: 'focus', v: e.isContentEditable ? e.innerText : (e.value || ''), type: type, hint: hint, multi: multi, s: c[0], e: c[1]})); } catch (x) {}
+      try { window.DuoInput && DuoInput.postMessage(JSON.stringify({t: 'focus', v: lastVal, type: type, hint: hint, multi: multi, s: c[0], e: c[1]})); } catch (x) {}
       return;
     }
-    try { DuoBridge.onEditFocus(e.isContentEditable ? e.innerText : (e.value || ''), type, hint, multi, c[0], c[1]); } catch (x) {}
+    try { DuoBridge.onEditFocus(lastVal, type, hint, multi, c[0], c[1]); } catch (x) {}
+  }
+  // 輸入框所在的選取範圍。網頁元件（shadow DOM，例如 B 站留言框）裡的游標，
+  // 有的 WebView 版本只有元件自己的 getSelection 看得到、有的只有 window.getSelection 看得到：
+  // 讀的時候用游標真的在輸入框裡的那一個
+  function sels(e){
+    var r = e.getRootNode ? e.getRootNode() : document, a = [];
+    if (r && r !== document && r.getSelection) { try { var x = r.getSelection(); if (x) a.push(x); } catch (z) {} }
+    a.push(window.getSelection());
+    return a;
+  }
+  function selOf(e){
+    var a = sels(e);
+    for (var i = 0; i < a.length; i++) if (a[i].rangeCount && e.contains(a[i].getRangeAt(0).startContainer)) return a[i];
+    return a[a.length - 1];
+  }
+  function setSel(e, r){
+    sels(e).forEach(function(s){ try { s.removeAllRanges(); s.addRange(r); } catch (z) {} });
   }
   // 輸入框裡的游標／選取範圍（字元位置）；拿不到時回傳 -1
   function caret(e){
     try {
       if (e.isContentEditable) {
-        var s = window.getSelection(); if (!s || !s.rangeCount) return [-1, -1];
+        var s = selOf(e); if (!s || !s.rangeCount) return [-1, -1];
         var r = s.getRangeAt(0); if (!e.contains(r.startContainer)) return [-1, -1];
         var a = document.createRange(); a.selectNodeContents(e);
         a.setEnd(r.startContainer, r.startOffset); var st = a.toString().length;
@@ -1594,7 +1659,7 @@ class Browser {
       }
       if (!a) return;
       r.setStart(a[0], a[1]); if (b) r.setEnd(b[0], b[1]); else r.collapse(true);
-      var sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
+      setSel(e, r);
     } catch (x) {}
   }
   // 外觀是 textarea、其實是搜尋框（例如 Google 搜尋列）：Enter 要直接送出，不是換行
@@ -1616,7 +1681,8 @@ class Browser {
     if (e && e.nodeType !== 1) e = e.parentElement || (e.host || null);
     return e;
   }
-  document.addEventListener('focusin', function(ev){ report(real(ev)); }, true);
+  // 取得焦點的當下網頁還沒把游標放到點的位置（常常是在最前面）：等一下再讀游標、通知原生
+  document.addEventListener('focusin', function(ev){ var e = real(ev); setTimeout(function(){ report(e); }, 30); }, true);
   // 網頁輸入框失去焦點（點了網頁別的地方）：通知原生收起看不見的打字框
   document.addEventListener('focusout', function(ev){
     var e = real(ev); if (!e || e !== window.__duoEl) return;
@@ -1626,16 +1692,57 @@ class Browser {
       try { DuoBridge.onEditBlur(); } catch (x) {}
     }, 200);
   }, true);
-  document.addEventListener('click', function(ev){ report(real(ev)); }, true);
+  // 點擊：點在輸入框的外框或文字後面的空白處時，被點到的不是輸入框本身，一樣當成點這個輸入框（讀新的游標位置）
+  document.addEventListener('click', function(ev){
+    var e = real(ev), cur = window.__duoEl;
+    if (!editable(e) && cur && cur.isConnected) {
+      var p = ev.composedPath ? ev.composedPath() : [];
+      if (p.indexOf(cur) >= 0 || (cur.contains && cur.contains(e))) e = cur;
+      else {
+        var b = cur.getBoundingClientRect();
+        if (ev.clientX >= b.left - 4 && ev.clientX <= b.right + 4 && ev.clientY >= b.top - 4 && ev.clientY <= b.bottom + 4) e = cur;
+      }
+    }
+    setTimeout(function(){ report(e); }, 0);
+  }, true);
   // v = 整個輸入框的新內容；s/en = 打字框的游標位置（網頁上的游標跟著放到同一個地方）
-  window.__duoSet = function(v, s, en){
-    var e = window.__duoEl; if (!e) return;
+  // 新內容 nw 比舊內容 old 多打的那一段（刪字時是空字串）
+  function inserted(old, nw){
+    var i = 0, n = Math.min(old.length, nw.length);
+    while (i < n && old[i] === nw[i]) i++;
+    var j = 0;
+    while (j < n - i && old[old.length - 1 - j] === nw[nw.length - 1 - j]) j++;
+    return nw.slice(i, nw.length - j);
+  }
+  window.__duoSet = function(v, s, en, synced){
+    var e = window.__duoEl, a = synced ? e : deepActive();
+    // 網頁自己換了輸入框（例如按「回复」開出新的回覆框、送出後換掉原本的框），
+    // 或送出後把框清空：原生打字框還留著上次打的字。以網頁現在的內容為準，只補上這次新打的字，
+    // 再讓原生打字框改成同樣的內容（不然每打一個字都會把上次的內容整串貼回去）
+    var swapped = !e || !e.isConnected || (a && a !== e && editable(a));
+    if (swapped && a && editable(a)) e = window.__duoEl = a;
+    if (!e || !e.isConnected) {
+      // 原本的輸入框已經被網頁拿掉（例如送出後），又找不到新的：收起鍵盤，點一下新的輸入框就能接著打
+      try { DuoBridge.onEditBlur(); } catch (x) {}
+      return;
+    }
+    var cur = valOf(e);
+    if (!synced && lastVal !== null && (swapped || (cur === '' && lastVal !== ''))) {
+      var ins = inserted(lastVal, v), c = caret(e), p = c[0] >= 0 ? c[0] : cur.length;
+      if (p > cur.length) p = cur.length;
+      v = cur.slice(0, p) + ins + cur.slice(Math.max(p, c[1] >= p ? c[1] : p));
+      s = en = p + ins.length;
+      window.__duoSet(v, s, en, true);
+      notify(e, [s, en]);
+      return;
+    }
+    lastVal = v;
     if (e.isContentEditable) {
       try {
         e.focus();
         // 選取整個輸入框內容（在 shadow DOM 裡 selectAll 不可靠，直接用 Range）
-        var sel = window.getSelection(), r = document.createRange();
-        r.selectNodeContents(e); sel.removeAllRanges(); sel.addRange(r);
+        var r = document.createRange();
+        r.selectNodeContents(e); setSel(e, r);
         if (document.execCommand('insertText', false, v)) { setCaret(e, s, en); return; }
       } catch (x) {}
       e.innerText = v;
@@ -1645,6 +1752,12 @@ class Browser {
       if (d && d.set) d.set.call(e, v); else e.value = v;   // 用原生 setter，React 等框架才會察覺
     }
     e.dispatchEvent(new Event('input', {bubbles: true, composed: true}));
+    setCaret(e, s, en);
+  };
+  // 點在文字中間後：鍵盤一打開，網頁上的游標會被畫回最前面（實際打字位置是對的）。
+  // 打字框準備好後再把網頁上的游標放回點的位置，看到的游標才對得上
+  window.__duoCaret = function(s, en){
+    var e = window.__duoEl; if (!e || !e.isConnected || !(s >= 0)) return;
     setCaret(e, s, en);
   };
   window.__duoSubmit = function(){
@@ -1659,13 +1772,14 @@ class Browser {
     }
   };
   // 子框架：接收原生送來的文字／送出／收起
-  var setVal = window.__duoSet, submitVal = window.__duoSubmit;
+  var setVal = window.__duoSet, submitVal = window.__duoSubmit, caretVal = window.__duoCaret;
   hookDI = function(){
     if (window.top === window || !window.DuoInput || DuoInput.onmessage) return;
     DuoInput.onmessage = function(ev){
       var m; try { m = JSON.parse(ev.data); } catch (x) { return; }
       if (m.t === 'set') setVal(String(m.v), m.s, m.e);
       else if (m.t === 'submit') submitVal();
+      else if (m.t === 'caret') caretVal(m.s, m.e);
       else if (m.t === 'blur' && window.__duoEl && window.__duoEl.blur) window.__duoEl.blur();
     };
   };

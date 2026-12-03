@@ -44,15 +44,61 @@ class ScreenView(ctx: Context) : View(ctx) {
         lineTo(10.5f * s, 18.8f * s); lineTo(7.5f * s, 12f * s); lineTo(13f * s, 12f * s); close()
     }
 
+    /**
+     * 放大鏡（影片全螢幕時下屏自己放大，網頁本身不縮放，上屏的影片就完全不受影響）：
+     * zoom = 放大倍率（1 = 沒放大）；viewRegion = 實際畫在這個螢幕上的那一塊（region 裡的一部分）。
+     * 畫面和觸控都用 viewRegion 換算，點擊的位置自然對得上。
+     */
+    var zoom = 1f
+        private set
+    private var panX = 0f
+    private var panY = 0f
+    val viewRegion = RectF()
+
+    private fun updateView() {
+        val w = region.width() / zoom
+        val h = region.height() / zoom
+        panX = panX.coerceIn(0f, (region.width() - w).coerceAtLeast(0f))
+        panY = panY.coerceIn(0f, (region.height() - h).coerceAtLeast(0f))
+        viewRegion.set(region.left + panX, region.top + panY, region.left + panX + w, region.top + panY + h)
+    }
+
+    /** 放大到 z 倍，放大視窗的左上角放在 (left, top)（虛擬顯示器座標）。 */
+    fun setZoom(z: Float, left: Float, top: Float) {
+        zoom = z.coerceIn(1f, MAX_ZOOM)
+        panX = left - region.left
+        panY = top - region.top
+        updateView()
+        invalidate()
+    }
+
+    /** 放大時平移（虛擬顯示器座標）。 */
+    fun panBy(dx: Float, dy: Float) {
+        if (zoom <= 1f) return
+        panX += dx; panY += dy
+        updateView()
+        invalidate()
+    }
+
+    fun resetZoom() {
+        if (zoom == 1f && panX == 0f && panY == 0f) return
+        zoom = 1f; panX = 0f; panY = 0f
+        updateView()
+        invalidate()
+    }
+
     fun attach(e: SpanEngine, r: RectF) {
         engine = e
         region.set(r)
+        updateView()
         invalidate()
     }
 
     fun detach() {
         engine = null
         region.setEmpty()
+        zoom = 1f; panX = 0f; panY = 0f
+        viewRegion.setEmpty()
         invalidate()
     }
 
@@ -65,14 +111,25 @@ class ScreenView(ctx: Context) : View(ctx) {
             drawLogo(canvas)
             return
         }
-        if (region.width() > 0f && width > 0) {
-            region.roundOut(src)
-            dst.set(0, 0, width, height)
-            canvas.drawBitmap(frame, src, dst, paint)
+        val vr = viewRegion
+        if (vr.width() > 0f && width > 0) {
+            if (zoom == 1f) {
+                vr.roundOut(src)
+                dst.set(0, 0, width, height)
+                canvas.drawBitmap(frame, src, dst, paint)
+            } else {
+                // 放大時用小數座標換算，平移才會平順（不會一格一格跳）
+                canvas.save()
+                canvas.scale(width / vr.width(), height / vr.height())
+                canvas.translate(-vr.left, -vr.top)
+                canvas.clipRect(vr)
+                canvas.drawBitmap(frame, 0f, 0f, paint)
+                canvas.restore()
+            }
         }
-        if (e.cursorVisible && region.contains(e.cursorX, e.cursorY)) {
-            val x = (e.cursorX - region.left) * width / region.width()
-            val y = (e.cursorY - region.top) * height / region.height()
+        if (e.cursorVisible && vr.contains(e.cursorX, e.cursorY)) {
+            val x = (e.cursorX - vr.left) * width / vr.width()
+            val y = (e.cursorY - vr.top) * height / vr.height()
             canvas.save()
             canvas.translate(x, y)
             canvas.drawPath(arrow, cursorFill)
@@ -99,6 +156,7 @@ class ScreenView(ctx: Context) : View(ctx) {
     }
 
     companion object {
+        const val MAX_ZOOM = 4f
         private var logoBmp: android.graphics.Bitmap? = null
         fun logo(ctx: Context): android.graphics.Bitmap? {
             if (logoBmp == null) logoBmp = runCatching {
