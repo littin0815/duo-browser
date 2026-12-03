@@ -792,6 +792,14 @@ class Browser {
         }
     }
 
+    /** 長按圖片 →「下載圖片」：用目前分頁的 Cookie、User-Agent、來源網頁下載到「下載」資料夾。 */
+    fun downloadImage(url: String) {
+        val t = tab
+        val cookies = if (t.incognito) WebViewCompat.getProfile(t.web).cookieManager else CookieManager.getInstance()
+        if (!Downloads.start(url, t.web.settings.userAgentString, null, null, t.web.url, cookies))
+            Session.ui?.flash(L.t("這張圖片無法下載", "这张图片无法下载", "This image can't be downloaded"))
+    }
+
     // ---------------- 網頁輸入框 ----------------
 
     /** 把指令送到正在打字的輸入框所在的框架：子框架用 WebMessage，主網頁用 evaluateJavascript。 */

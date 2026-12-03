@@ -180,6 +180,14 @@ object Downloads {
                     val t = (conn.contentType?.substringBefore(';')?.trim() ?: mime)
                         ?.takeIf { it.isNotBlank() && it != "application/octet-stream" } ?: guessMime(name) ?: "application/octet-stream"
                     type = t
+                    // 網址沒有副檔名（常見於圖片 CDN）時系統猜成 .bin：改用伺服器回報的類型
+                    if (name.endsWith(".bin", true) && t != "application/octet-stream")
+                        MimeTypeMap.getSingleton().getExtensionFromMimeType(t)?.let { name = name.dropLast(4) + "." + it }
+                    // 圖片 CDN 常在檔名後面加縮放參數（例如 xxx.jpg@336w_190h.avif）：拿掉參數，副檔名用實際的格式
+                    if (cd.isNullOrBlank() && t.startsWith("image/") && name.indexOf('@') > 0)
+                        MimeTypeMap.getSingleton().getExtensionFromMimeType(t)?.let {
+                            name = name.substringBefore('@').substringBeforeLast('.') + "." + it
+                        }
                     val total = conn.contentLengthLong
                     item = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, ContentValues().apply {
                         put(MediaStore.Downloads.DISPLAY_NAME, name)

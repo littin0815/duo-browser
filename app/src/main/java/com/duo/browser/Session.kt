@@ -96,6 +96,33 @@ object Session {
         engine = SpanEngine()
         gamepad = GamepadController()
         if (isThor) observeThorDisplays()
+        watchHomeKey()
+    }
+
+    /**
+     * 下屏按 Home：上屏是 Activity，系統會自己把它收到背景；下屏是 Presentation，
+     * 系統回到桌面時它還蓋在桌面上，看起來像沒反應。
+     * 收到「回桌面」通知、而且最後操作的是下屏時，自己把下屏收起來（App 留在上屏繼續用），
+     * 和最後操作上屏時按 Home 的效果對稱。從桌面圖示再開一次就恢復雙屏。
+     */
+    private fun watchHomeKey() {
+        val r = object : android.content.BroadcastReceiver() {
+            override fun onReceive(c: Context, i: Intent) {
+                if (i.getStringExtra("reason") != "homekey") return
+                if (!inputFromPresentation || bottomPres == null) return
+                if (screens[topDisplay]?.let { topDisplay in visible && !it.isFinishing } != true) return
+                bottomHidden = true
+                inputFromPresentation = false
+                scheduleLayout()
+            }
+        }
+        val f = android.content.IntentFilter(Intent.ACTION_CLOSE_SYSTEM_DIALOGS)
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 33) app.registerReceiver(r, f, Context.RECEIVER_EXPORTED)
+            else app.registerReceiver(r, f)
+        } catch (e: Exception) {
+            Log.w(TAG, "無法監聽 Home 鍵", e)
+        }
     }
 
     // ---------------- 螢幕偵測 ----------------

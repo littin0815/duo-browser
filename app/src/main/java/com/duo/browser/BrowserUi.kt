@@ -1048,7 +1048,7 @@ class BrowserUi(
 
     /**
      * 長按連結或圖片時的選單（下屏中間的卡片，點外面關閉）：
-     * 開啟、在新分頁開啟、在無痕分頁開啟、複製連結；圖片另有「在新分頁開啟圖片」「複製圖片網址」。
+     * 開啟、在新分頁開啟、在無痕分頁開啟、複製連結；圖片另有「在新分頁開啟圖片」「下載圖片」「複製圖片網址」。
      * fromIncognito：在無痕分頁裡長按（新分頁本來就是無痕，不再另外列「無痕分頁」）。
      */
     fun showLinkMenu(link: String?, image: String?, fromIncognito: Boolean, vx: Float = -1f, vy: Float = -1f) {
@@ -1105,6 +1105,7 @@ class BrowserUi(
         }
         if (image != null) {
             item("image", L.t("在新分頁開啟圖片", "在新标签页打开图片", "Open image in new tab")) { b.openLink(image, 1) }
+            item("download", L.t("下載圖片", "下载图片", "Download image")) { b.downloadImage(image) }
             item("copy", L.t("複製圖片網址", "复制图片网址", "Copy image address")) { copyText(image, L.t("已複製圖片網址", "已复制图片网址", "Image address copied")) }
         }
         val cw = dp(248)

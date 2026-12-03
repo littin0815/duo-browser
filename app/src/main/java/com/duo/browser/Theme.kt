@@ -264,8 +264,9 @@ class Icon(private val kind: String, color: Int, private val sizePx: Int) : Draw
             "minus" -> { m(5f, 12f); l(19f, 12f) }
             "check" -> { m(5f, 12.5f); l(10f, 17.5f); l(19f, 7f) }
             "reload" -> {
-                r.set(5f, 5f, 19f, 19f); path.addArc(r, -60f, 300f)
-                m(17.2f, 3.6f); l(17.2f, 7.6f); l(13.2f, 7.6f)
+                // 順時針的圓弧，缺口在右上；箭頭畫在圓弧的終點（正上方偏右），順著旋轉方向朝右
+                r.set(5f, 5f, 19f, 19f); path.addArc(r, -20f, 290f)
+                m(11.6f, 2.3f); l(14.6f, 5.1f); l(11.6f, 7.9f)
             }
             "home" -> { m(4f, 11f); l(12f, 4f); l(20f, 11f); m(6.5f, 9.5f); l(6.5f, 19.5f); l(17.5f, 19.5f); l(17.5f, 9.5f); m(10f, 19.5f); l(10f, 14f); l(14f, 14f); l(14f, 19.5f) }
             "search" -> { circle(10.5f, 10.5f, 6f); m(15f, 15f); l(20f, 20f) }
