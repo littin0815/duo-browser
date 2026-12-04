@@ -791,8 +791,10 @@ class BrowserUi(
     /** 讓輸入框所在的視窗取得焦點，再叫出鍵盤。 */
     private fun focusEditor() {
         // 輸入面板在上屏時，要先讓上屏成為系統的「焦點螢幕」，鍵盤才會出現
-        if (editorOnTop) Session.focusTopScreen()
         editField.requestFocusFromTouch()
+        // 雙屏時先讓下屏的 Presentation 拿回鍵盤控制權（不然鍵盤收起過一次後就叫不出來），再叫出鍵盤
+        if (editorOnTop && Session.claimBottomIme { if (editPanel.visibility == View.VISIBLE) showIme(editField) }) return
+        if (editorOnTop) Session.focusTopScreen()
         showIme(editField)
     }
 

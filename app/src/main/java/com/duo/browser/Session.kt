@@ -445,6 +445,46 @@ object Session {
         }
     }
 
+    private var afterBottomIme: (() -> Unit)? = null
+
+    /**
+     * 雙屏時上屏要叫出鍵盤前呼叫：讓下屏的 Presentation 成為「下屏的輸入法目標」。
+     *
+     * 鍵盤顯示在下屏，系統要下屏的輸入法目標是本 App 的視窗才肯叫出鍵盤。
+     * 但每次鍵盤收起，系統就把目標交回下屏最前面的 Activity——雙屏時那是 Presentation 底下的系統桌面
+     * （例如上屏按 Home 再回來之後），上屏怎麼點都叫不出鍵盤。
+     * 做法：在下屏短暫開一個看不見的畫面（ImeFocusActivity）再關掉，下屏變成焦點螢幕的那一下，
+     * 最上層的 Presentation 會拿到焦點並成為目標；接著把焦點還給上屏，再執行 then（叫出鍵盤）。
+     * 回傳 false = 不是雙屏 Presentation，不需要（呼叫端照常處理）。
+     */
+    fun claimBottomIme(then: () -> Unit): Boolean {
+        if (bottomPres == null) return false
+        val from = screens[topDisplay]?.takeIf { !it.isFinishing } ?: return false
+        val pending = afterBottomIme != null
+        afterBottomIme = then
+        if (pending) return true
+        val i = Intent(from, ImeFocusActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+        return try {
+            from.startActivity(i, ActivityOptions.makeBasic().setLaunchDisplayId(bottomDisplay).toBundle())
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "無法在下屏取得鍵盤焦點", e)
+            afterBottomIme = null
+            false
+        }
+    }
+
+    /** ImeFocusActivity 關掉後：焦點還給上屏，再叫出鍵盤。 */
+    fun afterImeFocus() {
+        focusTopScreen()
+        main.postDelayed({
+            val f = afterBottomIme
+            afterBottomIme = null
+            f?.invoke()
+        }, 120)
+    }
+
     private fun isInteractive(): Boolean =
         app.getSystemService(android.os.PowerManager::class.java)?.isInteractive ?: true
 

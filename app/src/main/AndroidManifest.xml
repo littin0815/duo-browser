@@ -134,6 +134,15 @@
             android:taskAffinity="${applicationId}.screen"
             android:windowSoftInputMode="adjustNothing" />
 
+        <!-- 下屏鍵盤用：在下屏短暫開一下就關（看不見），讓下屏的 Presentation 拿回鍵盤控制權（見 Session.claimBottomIme） -->
+        <activity
+            android:name=".ImeFocusActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:noHistory="true"
+            android:taskAffinity="${applicationId}.imefocus"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <!-- 更新用：把下載好的 APK 交給系統安裝程式（不公開，只有安裝時的單次讀取授權） -->
         <provider
             android:name=".UpdateFileProvider"
