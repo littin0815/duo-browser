@@ -54,8 +54,10 @@ class SpanEngine {
     /** DUAL = 網頁跨兩個螢幕；TOP / BOTTOM = 只剩一個螢幕看得見，變成一般單屏瀏覽器。 */
     enum class Mode { DUAL, TOP, BOTTOM }
 
-    var frame: Bitmap? = null
+    /** 目前的網頁畫格。 */
+    @Volatile var current: FrameBuf? = null
         private set
+    val frame: Bitmap? get() = current?.bmp
     var started = false
         private set
 
@@ -83,10 +85,10 @@ class SpanEngine {
     var cursorY = 0f; private set
     var cursorVisible = false
 
-    private var reader: ImageReader? = null
+    @Volatile private var reader: ImageReader? = null
     private var vd: VirtualDisplay? = null
     private var presentation: WebPresentation? = null
-    private val held = ArrayDeque<Image>()
+    private val held = ArrayDeque<FrameBuf>()
     private val main = Handler(Looper.getMainLooper())
 
     private var touchOwner: ScreenView? = null
@@ -123,15 +125,24 @@ class SpanEngine {
         cursorY = topH / 2f
 
         val r = ImageReader.newInstance(
-            vw, vh, PixelFormat.RGBA_8888, 4,
+            vw, vh, PixelFormat.RGBA_8888, 6,
             HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_GPU_COLOR_OUTPUT
         )
-        r.setOnImageAvailableListener({ onImage(it) }, main)
+        // 畫格直接在繪圖執行緒處理、畫到螢幕，不經過主執行緒
+        r.setOnImageAvailableListener({ onImage(it) }, ScreenRenderer.handler)
         reader = r
 
         val dm = Session.app.getSystemService(DisplayManager::class.java)
         // flags = 0 → 私有顯示器，只有本 App 能放內容，不需要任何權限
-        val d = dm.createVirtualDisplay("duo-span", vw, vh, dpi, r.surface, 0)
+        val d = if (android.os.Build.VERSION.SDK_INT >= 34) {
+            // 虛擬顯示器預設 60Hz；要求和實體螢幕一樣的 120Hz，網頁才有機會畫到 120 張
+            dm.createVirtualDisplay(
+                android.hardware.display.VirtualDisplayConfig.Builder("duo-span", vw, vh, dpi)
+                    .setSurface(r.surface)
+                    .setRequestedRefreshRate(120f)
+                    .build(), null, null)
+                ?: dm.createVirtualDisplay("duo-span", vw, vh, dpi, r.surface, 0)
+        } else dm.createVirtualDisplay("duo-span", vw, vh, dpi, r.surface, 0)
         vd = d
 
         // 用 Application context：虛擬顯示器和 WebView 不屬於任何一個螢幕的 Activity，
@@ -444,30 +455,43 @@ class SpanEngine {
         w.destroy()
     }
 
+    @Volatile private var starved = false
     private fun onImage(r: ImageReader) {
+        if (!synchronized(ScreenRenderer.lock) { takeImage(r) }) return
+        ScreenRenderer.drawAll()
+    }
+
+    /** 取出最新畫格（持有鎖時呼叫）；沒有新畫格時回傳 false。 */
+    private fun takeImage(r: ImageReader): Boolean {
+        if (reader !== r) return false
         val img = try {
             r.acquireLatestImage()
         } catch (e: IllegalStateException) {
+            starved = true
             null
-        } ?: return
+        } ?: return false
         // 畫面暫停中（全螢幕切換的過程）：丟掉新畫面，螢幕停在切換前的那一張
         if (SystemClock.uptimeMillis() < frozenUntil) {
-            img.close(); return
+            img.close(); return false
         }
         val hb = img.hardwareBuffer
         if (hb == null) {
-            img.close(); return
+            img.close(); return false
         }
         val bmp = Bitmap.wrapHardwareBuffer(hb, ColorSpace.get(ColorSpace.Named.SRGB))
-        hb.close()
         if (bmp == null) {
-            img.close(); return
+            hb.close(); img.close(); return false
         }
-        // 保留最近兩張，避免正在顯示的緩衝區被生產者覆寫
-        held.addLast(img)
-        frame = bmp
-        while (held.size > 2) held.removeFirst().close()
-        Session.invalidateScreens()
+        // 保留最近兩張，避免正在顯示的緩衝區被生產者覆寫；
+        // 直接顯示模式下螢幕自己也會持有參照，等系統放掉才還回去
+        val fb = FrameBuf(img, hb, bmp) {
+            // 之前因為緩衝區被佔滿而拿不到新畫格：現在空出一個了，補拿一次
+            if (starved) { starved = false; ScreenRenderer.handler.post { reader?.let { onImage(it) } } }
+        }
+        held.addLast(fb)
+        current = fb
+        while (held.size > (if (ScreenRenderer.direct) 1 else 2)) held.removeFirst().release()
+        return true
     }
 
     // ---------------- 切換時暫停畫面 ----------------
@@ -475,7 +499,7 @@ class SpanEngine {
     // 網頁全螢幕改成「影片放上屏」的過程中，WebView 會先進真的全螢幕、再退回一般網頁、再排成假全螢幕，
     // 中間幾個畫面一閃一閃的。切換期間螢幕停在原本的畫面，排好之後才一次換過去。
 
-    private var frozenUntil = 0L
+    @Volatile private var frozenUntil = 0L
 
     /** 暫停更新畫面最多 ms 毫秒（時間到自動恢復，避免卡住）。 */
     fun freeze(ms: Long) {
@@ -498,9 +522,11 @@ class SpanEngine {
         try { presentation?.dismiss() } catch (_: Exception) {}
         presentation = null
         vd?.release(); vd = null
-        held.forEach { it.close() }; held.clear()
-        frame = null
-        reader?.close(); reader = null
+        synchronized(ScreenRenderer.lock) {
+            held.forEach { it.release() }; held.clear()
+            current = null
+            reader?.close(); reader = null
+        }
         started = false
     }
 
@@ -933,8 +959,11 @@ class WebPresentation(outer: Context, display: Display) :
             it.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             // 網頁往右移／往上推、或檢視器只用上屏時，露出來的地方是黑邊
             it.setBackgroundDrawable(ColorDrawable(Color.BLACK))
+            // 要求 120Hz（不然系統預設把一般 App 的畫面節奏壓在 60）
+            it.attributes = it.attributes.apply { preferredRefreshRate = 120f }
         }
         root = FrameLayout(context)
+        if (android.os.Build.VERSION.SDK_INT >= 35) root.setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_HIGH)
         webLayer = FrameLayout(context)
         root.addView(webLayer, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         val realWm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager

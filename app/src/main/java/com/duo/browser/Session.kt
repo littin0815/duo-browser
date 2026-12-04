@@ -795,8 +795,8 @@ object Session {
     // ---------------- 給其他元件用的工具 ----------------
 
     fun invalidateScreens() {
-        screens.values.forEach { a -> a.allHosts().forEach { it.screen.postInvalidateOnAnimation() } }
-        bottomPres?.host?.screen?.postInvalidateOnAnimation()
+        ScreenRenderer.requestDraw()
+        ScreenRenderer.invalidateCursors()
     }
 
     /** 要顯示對話框、開其他 App 時用的 Activity：優先用下屏（操作螢幕）。 */
