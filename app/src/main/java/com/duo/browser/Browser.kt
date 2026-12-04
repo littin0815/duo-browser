@@ -314,7 +314,7 @@ class Browser {
             // 和一般瀏覽器一樣允許 https 網頁裡的 http 圖片／影片（仍擋 http 腳本）。
             // 預設全部擋掉，B 站留言的大圖檢視器用 http 網址載入原圖，會顯示「The image cannot be loaded」
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-            textZoom = prefs.textZoom
+            textZoom = textZoomFor(t)
             // 網頁不需要直接讀本機檔案或其他 App 的 content://（本機 PDF／文字檔都先複製再經 appassets 提供）
             allowFileAccess = false
             allowContentAccess = false
@@ -380,6 +380,8 @@ class Browser {
                 t.pageUrl = url
                 t.adBlocked.set(0)
                 view.settings.setSupportZoom(true) // 換頁時恢復（圖片檢視器開著時會暫時關掉）
+                // 電腦版上一頁可能因為網站最小寬度而額外放大了字，新網頁先恢復（見 Bridge.extraTextZoom）
+                view.settings.textZoom = textZoomFor(t)
                 t.gmMenus.clear()
                 t.lazyLoaded.clear()
                 t.pseudoFs = false
@@ -549,6 +551,7 @@ class Browser {
             t.desktop = d
             t.compat = c
             applyUa(t.web, d, c)
+            t.web.settings.textZoom = textZoomFor(t)
         }
         // 先記下目標網址：載入途中切換電腦版時，才知道要用新設定重開哪一頁
         t.url = url
@@ -634,6 +637,7 @@ class Browser {
         if (loading) w.stopLoading()
         t.desktop = on
         applyUa(w, on, t.compat)
+        w.settings.textZoom = textZoomFor(t)
         Session.ui?.onDesktopModeChanged()
         if (loading && !url.isNullOrBlank()) w.loadUrl(url) else w.reload()
         Session.ui?.flash(if (on) L.t("電腦版網頁", "电脑版网页", "Desktop site") else L.t("手機版網頁", "手机版网页", "Mobile site"))
@@ -721,13 +725,33 @@ class Browser {
     fun reload() = web.reload()
     fun home() = loadIn(tab, prefs.home)
 
+    /**
+     * 「文字大小」怎麼套用：
+     * - 手機版：WebView 的 textZoom（只放大字，手機版網頁本來就設計成可以調字級）。
+     * - 電腦版：textZoom 固定 100，改成把版面寬度除以倍率（見 desktopWidthFor），
+     *   整個網頁（字、卡片、標題框）一起放大再重新排版，和電腦版 Chrome 的縮放一樣。
+     *   只放大字的話，B 站這類固定高度的卡片標題會被切掉、上方選單也會擠到跑版。
+     */
+    private fun textZoomFor(t: Tab): Int = if (t.desktop) 100 else prefs.textZoom
+
+    /** 電腦版實際使用的版面寬度（CSS px）：設定的寬度 ÷ 文字大小倍率。 */
+    private fun desktopWidthFor(): Int =
+        (prefs.desktopWidth * 100 / prefs.textZoom.coerceAtLeast(10)).coerceAtLeast(320)
+
     fun zoomText(delta: Int) {
         val now = SystemClock.uptimeMillis()
         if (now - lastZoomAt < 150) return
         lastZoomAt = now
         val z = (prefs.textZoom + delta).coerceIn(50, 300)
         prefs.textZoom = z
-        tabs.forEach { it.web.settings.textZoom = z }
+        tabs.forEach { t ->
+            t.web.settings.textZoom = textZoomFor(t)
+            // 電腦版：直接改目前網頁的版面寬度（不用重新載入）
+            if (t.desktop) t.web.evaluateJavascript(
+                "(function(){var w=0;try{w=DuoBridge.desktopWidth();}catch(x){}if(!w)return;" +
+                    "if(window.__duoSetWidth){__duoSetWidth(w);return;}" +
+                    "var ms=document.querySelectorAll('meta[name=\"viewport\"]');for(var i=0;i<ms.length;i++)ms[i].content='width='+w;})()", null)
+        }
         Session.ui?.flash(L.t("文字大小", "文字大小", "Text size") + " $z%")
     }
 
@@ -910,7 +934,20 @@ class Browser {
 
         /** 電腦版時要強制的版面寬度（CSS px），0 = 不強制。網頁在載入最開頭就會呼叫。 */
         @JavascriptInterface
-        fun desktopWidth(): Int = if (t.desktop && !PdfViewer.isViewerUrl(t.pageUrl) && !TextViewer.isViewerUrl(t.pageUrl)) prefs.desktopWidth else 0 // PDF／文字閱讀器用原本的寬度
+        fun desktopWidth(): Int = if (t.desktop && !PdfViewer.isViewerUrl(t.pageUrl) && !TextViewer.isViewerUrl(t.pageUrl)) desktopWidthFor() else 0 // PDF／文字閱讀器用原本的寬度
+
+        /**
+         * 電腦版網站有最小寬度（例如 B 站 1100px），版面沒辦法再窄、整頁放大到不了設定的倍率時，
+         * 剩下的倍率改用「只放大字」補上。pct = 網頁實際寬度 ÷ App 要的寬度 × 100。
+         */
+        @JavascriptInterface
+        fun extraTextZoom(pct: Int) {
+            Session.main.post {
+                if (!t.desktop || !tabs.contains(t)) return@post
+                val z = pct.coerceIn(100, prefs.textZoom.coerceAtLeast(100))
+                if (t.web.settings.textZoom != z) t.web.settings.textZoom = z
+            }
+        }
 
         @JavascriptInterface
         fun compat(): Boolean = t.compat
@@ -968,12 +1005,33 @@ class Browser {
       if (!ms.length) { var m = document.createElement('meta'); m.name = 'viewport'; m.content = want; root.appendChild(m); return; }
       for (var i = 0; i < ms.length; i++) if (ms[i].content !== want) ms[i].content = want;
     };
+    // 網站有最小寬度（例如 B 站 1100px）、比設定的寬度還寬時：版面寬度改成網頁實際的寬度，
+    // 網站才會用這個寬度排版並置中（不然內容貼著左邊、右邊多一條空白）。文字放大時常遇到。
+    // 這樣整頁放大到不了設定的倍率，剩下的倍率改用「只放大字」補上（DuoBridge.extraTextZoom）。
+    // 每個寬度只調整一次：放大字可能讓網頁又變寬，反覆調整會越放越大。
+    var fitted = false;
+    var fit = function(){
+      var de = document.documentElement; if (!de || fitted) return;
+      var sw = de.scrollWidth;
+      if (sw > dw + 4 && sw < dw * 2) {
+        fitted = true;
+        want = 'width=' + sw; fix();
+        try { DuoBridge.extraTextZoom(Math.round(100 * sw / dw)); } catch (x) {}
+      }
+    };
+    // 「文字大小」改變時由 App 呼叫：換成新的寬度再重新檢查
+    window.__duoSetWidth = function(nw){
+      if (!(nw > 0)) return;
+      dw = nw; fitted = false; want = 'width=' + nw; fix();
+      try { DuoBridge.extraTextZoom(100); } catch (x) {}
+      setTimeout(fit, 300); setTimeout(fit, 1200);
+    };
     fix();
     var mo = new MutationObserver(fix);
     var startObs = function(){ if (document.documentElement) mo.observe(document.documentElement, {childList: true, subtree: true}); else setTimeout(startObs, 10); };
     startObs();
-    document.addEventListener('DOMContentLoaded', fix);
-    window.addEventListener('load', function(){ fix(); setTimeout(function(){ fix(); mo.disconnect(); }, 2000); });
+    document.addEventListener('DOMContentLoaded', function(){ fix(); setTimeout(fit, 300); });
+    window.addEventListener('load', function(){ fix(); fit(); setTimeout(function(){ fix(); fit(); mo.disconnect(); }, 2000); });
 
     // 電腦版網頁整個縮小顯示，沉浸式翻譯的懸浮球跟著變得很小：放大 2 倍（貼著螢幕邊緣放大）
     var imtFix = function(){
