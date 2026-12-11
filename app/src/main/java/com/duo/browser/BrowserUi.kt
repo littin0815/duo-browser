@@ -2943,7 +2943,7 @@ class BrowserUi(
                     LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1).apply { setMargins(dp(58), 0, dp(14), 0) })
             }
             var busy = false
-            row(dual, "phone", L.t("豎屏模式（實驗性）", "竖屏模式（实验性）", "Portrait mode (experimental)"),
+            row(dual, "phone", L.t("豎屏模式", "竖屏模式", "Portrait mode"),
                 L.t("兩個螢幕轉成直的並排，網頁從上屏延伸到下屏；頂端有工具列，往下捲時自動收起",
                     "两个屏幕转成竖的并排，网页从上屏延伸到下屏；顶部有工具栏，往下滚动时自动收起",
                     "Both screens turn upright side by side and the page spans them; the toolbar hides as you scroll down"),
