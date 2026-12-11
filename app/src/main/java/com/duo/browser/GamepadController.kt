@@ -94,6 +94,7 @@ class GamepadController : Choreographer.FrameCallback {
     }
 
     private fun handleButton(code: Int, down: Boolean) {
+        if (down) Session.engine.markUserInput()
         val action = actionFor(code)
         val ui = Session.ui
         if (ui != null && ui.panelOpen) {

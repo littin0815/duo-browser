@@ -937,6 +937,7 @@ class SpanEngine {
         else if (action == MotionEvent.ACTION_POINTER_DOWN) ownerPointers = ev.pointerCount
         else if (action == MotionEvent.ACTION_POINTER_UP) ownerPointers = ev.pointerCount - 1
         if (action == MotionEvent.ACTION_DOWN) {
+            markUserInput()
             fakeWm?.dismissIfOutside(e2.x, e2.y)
             lastTouchY = e2.y
             lastTouchX = e2.x
@@ -1410,6 +1411,14 @@ class SpanEngine {
         cursorVisible = true
         Session.invalidateScreens()
     }
+
+    /** 使用者最後一次真的按下（手指、手把）的時間；網頁自己要求全螢幕時用來判斷是不是使用者觸發的。 */
+    @Volatile private var lastUserInputAt = 0L
+
+    fun markUserInput() { lastUserInputAt = SystemClock.uptimeMillis() }
+
+    /** 最近 ms 毫秒內使用者有按過（可在任何執行緒呼叫）。 */
+    fun userInputWithin(ms: Long): Boolean = SystemClock.uptimeMillis() - lastUserInputAt < ms
 
     fun padDown() {
         if (touchOwner != null || webRoot == null) return

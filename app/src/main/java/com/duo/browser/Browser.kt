@@ -1202,6 +1202,12 @@ class Browser {
 
         @JavascriptInterface
         fun fsState(on: Boolean) {
+            // 安全：任何網頁都呼叫得到這裡。進入全螢幕會收起豎屏工具列（網址），
+            // 只接受使用者剛按過（5 秒內）的，免得網頁自己收起網址列、畫一條假的騙人
+            if (on && !Session.engine.userInputWithin(5000)) {
+                Session.main.post { Session.engine.unfreeze() } // 真全螢幕轉假全螢幕時畫面在等這裡，不能一直停著
+                return
+            }
             t.pseudoFs = on
             Session.main.post {
                 if (isShown(t)) Session.engine.resetShift()
