@@ -290,7 +290,7 @@ object UserScripts {
         lazyMatch.forEach { (id, m) ->
             // 已經在載入（網頁開頭的 stub 排了）就不要再送一次：6MB 的腳本重複解析很慢
             if (id in t.lazyLoaded || !urlMatches(url, m.first, m.second)) return@forEach
-            t.web.evaluateJavascript("!!window['__duoUS_$id']") { r -> if (r != "true") evalLazy(t, id) }
+            t.web.evaluateJavascript("!!(window['__duoUS_$id']||window['__duoUSp_$id'])") { r -> if (r != "true") evalLazy(t, id) }
         }
     }
 
@@ -314,10 +314,16 @@ object UserScripts {
             "var h=String(location.href),I=${JSONArray(includeRegexes(s))},E=${JSONArray(excludeRegexes(s))};" +
             "function t(l){for(var i=0;i<l.length;i++){try{if(new RegExp(l[i]).test(h))return true;}catch(e){}}return false;}" +
             "if(!t(I)||t(E))return;" +
-            // 大型腳本等網頁畫面出來、而且有空檔時才載入，不要跟網頁本身搶資源（網頁會開得比較快）
-            "function go(){try{G.load('$token','${s.id}');}catch(e){}}" +
-            "function idle(){if(window.requestIdleCallback)requestIdleCallback(go,{timeout:1500});else setTimeout(go,300);}" +
-            "if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',idle,{once:true});else idle();})();"
+            // 大型腳本等網頁載入完成（load）、而且網頁安靜下來（連續 1 秒沒有超過 50ms 的運算）才載入，不要跟網頁本身搶資源：
+            // 例如 YouTube 在 load 之後還要再花好幾秒建立頁面，沉浸式翻譯（6MB）在那時解析會讓頁面晚 2～3 秒出來。
+            // load 後最多等 12 秒；網頁一直沒觸發 load（有資源卡住）時 15 秒後也會載入。
+            // __duoUSp_ 旗標：已排定，原生的補載入不要搶先送
+            "window['__duoUSp_${s.id}']=1;var done=false,busy=0;" +
+            "try{new PerformanceObserver(function(){busy=performance.now();}).observe({type:'longtask'});}catch(e){}" +
+            "function go(){if(done)return;done=true;try{G.load('$token','${s.id}');}catch(e){}}" +
+            "function quiet(t0){if(done)return;var n=performance.now();if(n-busy>=1000||n-t0>=12000)go();else setTimeout(function(){quiet(t0);},250);}" +
+            "function start(){quiet(performance.now());}" +
+            "if(document.readyState==='complete')start();else addEventListener('load',start,{once:true});setTimeout(go,15000);})();"
     }
 
     private fun cbName(id: String) = "__duo_" + cbKey + "_" + id

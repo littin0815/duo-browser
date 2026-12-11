@@ -311,6 +311,7 @@ class Icon(private val kind: String, color: Int, private val sizePx: Int) : Draw
             "language" -> { m(4f, 6f); l(12f, 6f); m(8f, 4f); l(8f, 6f); m(5.5f, 6f); path.quadTo(7f, 12f, 12f, 14f); m(10.5f, 6f); path.quadTo(9f, 12f, 4f, 14.5f); m(12f, 20f); l(16f, 10f); l(20f, 20f); m(13.4f, 16.6f); l(18.6f, 16.6f) }
             "desktop" -> { rr(3f, 4.5f, 21f, 16f, 2f); m(9f, 20f); l(15f, 20f); m(12f, 16f); l(12f, 20f) }
             "phone" -> { rr(7f, 3f, 17f, 21f, 2.5f); m(11f, 18f); l(13f, 18f) }
+            "rotate" -> { r.set(4f, 4f, 20f, 20f); path.addArc(r, -60f, 300f); m(16.5f, 3f); l(16f, 6.1f); l(19.2f, 6.6f) }
             "shield" -> { m(12f, 3.5f); l(19.5f, 6.5f); l(19.5f, 11.5f); path.quadTo(19.5f, 17.5f, 12f, 20.5f); path.quadTo(4.5f, 17.5f, 4.5f, 11.5f); l(4.5f, 6.5f); path.close(); m(8.8f, 12f); l(11f, 14.2f); l(15.4f, 9.6f) }
             "layout" -> { rr(4f, 3f, 20f, 21f, 2.5f); m(4f, 12f); l(20f, 12f) }
             "swap" -> { m(7f, 4f); l(7f, 20f); m(4f, 7f); l(7f, 4f); l(10f, 7f); m(17f, 20f); l(17f, 4f); m(14f, 17f); l(17f, 20f); l(20f, 17f) }

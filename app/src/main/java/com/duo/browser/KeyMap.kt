@@ -28,6 +28,7 @@ enum class PadAction(private val tw: String, private val cn: String, private val
     CENTER_CURSOR("游標置中", "光标居中", "Center cursor"),
     TOGGLE_DESKTOP("電腦版/手機版切換", "电脑版/手机版切换", "Desktop/mobile site"),
     TOGGLE_BOTTOM_MODE("下屏模式切換", "下屏模式切换", "Bottom mode"),
+    SWAP_PAIR("交換左右分頁（其他模式：游標置中）", "交换左右标签页（其他模式：光标居中）", "Swap left/right tabs (else: center cursor)"),
     ;
 
     val label: String get() = L.t(tw, cn, en)
@@ -70,7 +71,8 @@ object KeyMap {
         KeyEvent.KEYCODE_BUTTON_R2 to PadAction.ZOOM_IN,
         KeyEvent.KEYCODE_BUTTON_START to PadAction.MENU,
         KeyEvent.KEYCODE_BUTTON_SELECT to PadAction.TOGGLE_BOTTOM_MODE,
-        KeyEvent.KEYCODE_BUTTON_THUMBL to PadAction.CENTER_CURSOR,
+        // L3：雙分頁時交換左右分頁，其他模式游標置中。豎屏順轉時 L3/R3 會對調（GamepadController.swapThumbs）
+        KeyEvent.KEYCODE_BUTTON_THUMBL to PadAction.SWAP_PAIR,
         KeyEvent.KEYCODE_BUTTON_THUMBR to PadAction.SCROLL_TOP,
         KeyEvent.KEYCODE_DPAD_UP to PadAction.SCROLL_UP,
         KeyEvent.KEYCODE_DPAD_DOWN to PadAction.SCROLL_DOWN,

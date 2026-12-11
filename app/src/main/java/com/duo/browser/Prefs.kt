@@ -60,6 +60,43 @@ class Prefs(ctx: Context) {
         get() = sp.getBoolean("sideBar", false)
         set(v) = sp.edit().putBoolean("sideBar", v).apply()
 
+    /**
+     * 設定裡的「豎屏模式」開關：開著才能用豎屏（自動轉向或長按 Select 手動切換）；關著一律橫屏。
+     * 舊版沒有這個開關：第一次讀時，目前是豎屏（或開著自動轉向）就當作開著，並存起來
+     * （不存的話之後轉回橫屏，開關就跟著變成關的）。
+     */
+    var portraitMode: Boolean
+        get() {
+            if (!sp.contains("portraitMode")) {
+                val v = portrait || autoRotate
+                sp.edit().putBoolean("portraitMode", v).apply()
+                return v
+            }
+            return sp.getBoolean("portraitMode", false)
+        }
+        set(v) = sp.edit().putBoolean("portraitMode", v).apply()
+
+    /** 目前是豎屏（橫屏 = false）。 */
+    var portrait: Boolean
+        get() = sp.getBoolean("portrait", false)
+        set(v) = sp.edit().putBoolean("portrait", v).apply()
+
+    /** 豎屏模式的方向：false = 上屏在左邊（機身逆時針轉）、true = 上屏在右邊（順時針轉）。 */
+    /** 豎屏時兩個螢幕的分工：false = 放大裁切（網頁左右橫跨兩屏）、true = 雙分頁（左右各顯示一個分頁）。 */
+    var portraitPair: Boolean
+        get() = sp.getBoolean("portraitPair", false)
+        set(v) = sp.edit().putBoolean("portraitPair", v).apply()
+
+    /** 豎屏的方向：true = 上屏在右邊（預設）；false = 逆轉 90 度（上屏在左邊）。 */
+    var portraitFlip: Boolean
+        get() = sp.getBoolean("portraitFlip2", true)
+        set(v) = sp.edit().putBoolean("portraitFlip2", v).apply()
+
+    /** 豎屏模式的切換方式：true = 自動（依機身方向，系統的「自動旋轉」也要開著）；false = 手動（長按 Select）。 */
+    var autoRotate: Boolean
+        get() = sp.getBoolean("autoRotate", false)
+        set(v) = sp.edit().putBoolean("autoRotate", v).apply()
+
     /** 內建廣告阻擋。 */
     var adBlock: Boolean
         get() = sp.getBoolean("adBlock", false)
@@ -114,6 +151,21 @@ class Prefs(ctx: Context) {
         val o = try { JSONObject(sp.getString("siteDesktop", "{}") ?: "{}") } catch (e: Exception) { JSONObject() }
         o.put(site, desktop)
         sp.edit().putString("siteDesktop", o.toString()).apply()
+    }
+
+    /**
+     * 每個網站的版面：LAYOUT_MOBILE / LAYOUT_DESKTOP；沒記錄 = LAYOUT_AUTO（依網站和顯示模式自動決定）。
+     * 換成三檔時用新的記錄（舊的「這個網站用電腦版」記錄不沿用，全部回到自動）。
+     */
+    fun siteLayout(site: String): String {
+        val o = try { JSONObject(sp.getString("siteLayout", "{}") ?: "{}") } catch (e: Exception) { JSONObject() }
+        return o.optString(site, LAYOUT_AUTO).takeIf { it == LAYOUT_MOBILE || it == LAYOUT_DESKTOP } ?: LAYOUT_AUTO
+    }
+
+    fun setSiteLayout(site: String, mode: String) {
+        val o = try { JSONObject(sp.getString("siteLayout", "{}") ?: "{}") } catch (e: Exception) { JSONObject() }
+        if (mode == LAYOUT_AUTO) o.remove(site) else o.put(site, mode)
+        sp.edit().putString("siteLayout", o.toString()).apply()
     }
 
     /**
@@ -208,6 +260,9 @@ class Prefs(ctx: Context) {
 
     companion object {
         const val DEFAULT_HOME = "https://www.google.com"
+        const val LAYOUT_AUTO = "auto"
+        const val LAYOUT_MOBILE = "mobile"
+        const val LAYOUT_DESKTOP = "desktop"
         /** 預設書籤依介面語言決定（維基百科用對應語言的版本） */
         val DEFAULT_BOOKMARKS: List<Bookmark>
             get() = listOf(

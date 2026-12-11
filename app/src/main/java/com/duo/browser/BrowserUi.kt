@@ -18,6 +18,7 @@ import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -55,7 +56,10 @@ class BrowserUi(
 
     // 輸入面板用自己螢幕的 context（不同螢幕的 dpi 不同）
     private val ectx: Context = editorHost.context
-    private val editorOnTop = editorHost !== bottom
+    /** 豎屏模式（只有上屏、轉成直的）：頂端放 Safari 風格的工具列，選單鈕不顯示。 */
+    private val portrait = Session.engine.portraitTop
+    // 豎屏時鍵盤在上屏下半部，輸入面板放頂端才不會被蓋住
+    private val editorOnTop = editorHost !== bottom || portrait
     private fun edp(v: Int) = (v * ectx.resources.displayMetrics.density).roundToInt()
 
     private val appName get() = L.t("雙屏瀏覽器", "双屏浏览器", "Duo Browser")
@@ -149,7 +153,8 @@ class BrowserUi(
     private var scrollToMode = false
 
     /** 設定頁「這個網站用電腦版」的開關；不在設定頁時是 null。 */
-    private var desktopModeToggle: ToggleView? = null
+    /** 設定頁「這個網站的版面」三個選項重畫（設定頁沒開時 null）。 */
+    private var layoutPickRefresh: (() -> Unit)? = null
 
     // ---- 頁籤（分頁／書籤／歷史／設定），選到的那個底下有一塊會滑動的亮色塊 ----
     private val segFrame = FrameLayout(ctx)
@@ -266,9 +271,41 @@ class BrowserUi(
     private var sideBookmarkBtn: TextView? = null
     private var menuBookmarkBtn: ImageView? = null
 
+    // ---- 豎屏模式的頂端工具列（要宣告在 init 前面，init 裡建好的值才不會被蓋回初始值） ----
+    private var pBar: FrameLayout? = null
+    private var pRow: LinearLayout? = null
+    private var pUrl: TextView? = null
+    private var pTabs: TextView? = null
+    private var barH = 0
+    /** 1 = 完全展開、0 = 完全收起 */
+    private var barFrac = 1f
+    private var barTarget = 1f
+    private var barAnim: ValueAnimator? = null
+    private var scrollAcc = 0f
+    /** 工具列剛動過（網頁高度改變會造成假的捲動事件）：這之前不理會慣性捲動 */
+    private var barGuardUntil = 0L
+    private var fsHidden = false
+    private var pStrip: LinearLayout? = null
+    private var pStripScroll: android.widget.HorizontalScrollView? = null
+    private var stripTabs: List<Tab> = emptyList()
+    private var stripCurrent: Tab? = null
+    private val stripUpdaters = ArrayList<() -> Unit>()
+    private var pNav: View? = null
+    private var pPlus: View? = null
+    private var pStripH = 0
+    /** 分頁列目前是「收起時只剩左右兩格」的樣子。 */
+    private var stripCompact = false
+    private var fingerDown = false
+    private var lastBarDy = 0f
+
+    /** 雙分頁：工具列收起時分頁列留著（收起後還看得到的高度）。 */
+    private val barMinVis: Int get() = if (Session.engine.portraitPair && pStripH > 0) pStripH + dp(2) else 0
+    private val barHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
     init {
         // 上螢幕（工具列最先加，輸入面板、提示等會蓋在它上面）
         buildSideBar()
+        buildPortraitBar()
         top.overlay.addView(progress, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
             (4 * top.context.resources.displayMetrics.density).roundToInt(), Gravity.TOP))
         top.overlay.addView(toast, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -294,6 +331,397 @@ class BrowserUi(
         editorHost.overlay.addView(editPanel, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT, if (editorOnTop) Gravity.TOP else Gravity.BOTTOM))
         refreshSideTabs() // 頁籤建好後補上分頁數
+        if (portrait) {
+            menuBtn.visibility = View.GONE
+            setBarFrac(1f)
+            Session.engine.setWebInset(barH)
+        }
+    }
+
+    // ---- 豎屏模式的頂端工具列（Safari 風格：往下捲時縮小並往上收起，往上捲時再出現） ----
+
+    private fun buildPortraitBar() {
+        if (!portrait) return
+        val c = top.context
+        val d = c.resources.displayMetrics.density
+        fun px(v: Int) = (v * d).roundToInt()
+        // 網頁延伸到下屏時：工具列高度 = 下屏頂端在上屏的位置（和橫屏左側工具列的寬度同一個道理），
+        // 工具列展開時網頁最上端剛好切齊兩塊螢幕
+        // 兩行：上面是導覽列和網址，下面是分頁列（像電腦版 Chrome）
+        val rowH = px(52)
+        val stripH = px(40)
+        barH = maxOf(rowH + stripH + px(4), Session.engine.portraitBarH)
+        val bar = FrameLayout(c).apply {
+            background = object : Drawable() {
+                private val fill = android.graphics.Paint().apply { color = T.withAlpha(T.BG, 0xF5) }
+                private val line = android.graphics.Paint().apply { color = T.withAlpha(T.cur.grid, 0x40) }
+                override fun draw(cv: Canvas) {
+                    val b = bounds
+                    cv.drawRect(b, fill)
+                    cv.drawRect(b.left.toFloat(), b.bottom - d, b.right.toFloat(), b.bottom.toFloat(), line)
+                }
+                override fun setAlpha(alpha: Int) {}
+                override fun setColorFilter(cf: android.graphics.ColorFilter?) {}
+                @Deprecated("Deprecated in Java")
+                override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+            }
+            isClickable = true // 工具列的空隙不要點到網頁
+        }
+        val row = LinearLayout(c).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(px(6), 0, px(6), 0)
+        }
+        fun ib(kind: String, desc: String, onClick: () -> Unit) = iconBtn(kind, desc, c, sizeDp = 44, quiet = true, onClick = onClick).apply {
+            layoutParams = LinearLayout.LayoutParams(px(44), px(44)).apply { setMargins(px(1), 0, px(1), 0) }
+        }
+        row.addView(ib("back", L.t("上一頁", "上一页", "Back")) { Session.browser?.back() })
+        row.addView(ib("forward", L.t("下一頁", "下一页", "Forward")) { Session.browser?.forward() })
+        val url = TextView(c).apply {
+            textSize = 15f
+            setTextColor(T.TEXT)
+            setHintTextColor(T.TEXT3)
+            hint = L.t("搜尋或輸入網址", "搜索或输入网址", "Search or enter address")
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.CENTER
+            setPadding(px(14), 0, px(14), 0)
+            background = pillBg(999f, d)
+            isFocusable = true
+            setOnClickListener { promptUrl() }
+            Motion.polish(this, focusGrow = false)
+        }
+        row.addView(url, LinearLayout.LayoutParams(0, px(40), 1f).apply { setMargins(px(6), 0, px(6), 0) })
+        row.addView(ib("reload", L.t("重新整理", "刷新", "Reload")) { Session.browser?.reload() })
+        row.addView(ib("menu", L.t("選單", "菜单", "Menu")) {
+            if (panel.visibility == View.VISIBLE) closeAll() else openMenu(fromPad = false, focusUrl = false)
+        })
+        // 分頁列：可以左右捲動，最右邊是「新分頁」
+        val strip = LinearLayout(c).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val scroll = android.widget.HorizontalScrollView(c).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(strip, ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, stripH))
+        }
+        val plus = ib("plus", L.t("新分頁", "新标签页", "New tab")) {
+            val b = Session.browser ?: return@ib
+            b.newTab(Session.prefs.home, switch = true, atEnd = true, incognito = b.tab.incognito)
+        }.apply { layoutParams = LinearLayout.LayoutParams(px(40), px(40)) }
+        val stripRow = LinearLayout(c).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(px(8), 0, px(4), 0)
+            addView(scroll, LinearLayout.LayoutParams(0, stripH, 1f))
+            addView(plus)
+        }
+        pNav = row; pPlus = plus; pStripH = stripH
+        val content = LinearLayout(c).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, rowH))
+            addView(stripRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, stripH))
+        }
+        // 內容貼齊工具列下緣（分頁列緊鄰網頁），多出來的高度留在上面
+        bar.addView(content, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+            rowH + stripH, Gravity.BOTTOM).apply { bottomMargin = px(2) })
+        top.overlay.addView(bar, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, barH, Gravity.TOP))
+        pBar = bar; pRow = content; pUrl = url; pStrip = strip; pStripScroll = scroll
+        refreshTabStrip()
+    }
+
+    // ---- 豎屏分頁列（電腦版 Chrome 的邏輯：分頁平分寬度，太多時縮到最小寬度後可以左右捲動） ----
+    private fun refreshTabStrip() {
+        val strip = pStrip ?: return
+        val b = Session.browser ?: return
+        if (b.tabs.isEmpty()) return
+        val cur = b.tab
+        val pair = Session.engine.portraitPair
+        val compact = pair && barFrac < 0.5f
+        val all = b.tabs.filter { it.incognito == cur.incognito }
+        // 雙分頁收起時只剩左右兩格（各佔一半）
+        val group = if (compact) all.take(2) else all
+        if (group == stripTabs && cur === stripCurrent && compact == stripCompact) { stripUpdaters.forEach { it() }; return }
+        stripTabs = group; stripCurrent = cur; stripCompact = compact
+        pPlus?.visibility = if (compact) View.GONE else View.VISIBLE
+        strip.removeAllViews(); stripUpdaters.clear()
+        val c = strip.context
+        val d = c.resources.displayMetrics.density
+        fun px(v: Int) = (v * d).roundToInt()
+        // 還沒排版時用螢幕短邊（豎屏時的寬度）估算
+        val full = minOf(top.width, top.height).takeIf { it > 0 } ?: px(360)
+        val avail = (if (compact) full - px(16) else pStripScroll?.width?.takeIf { it > 0 } ?: (full - px(60)))
+            .coerceAtLeast(px(120))
+        val w = if (compact) avail / 2 - px(4) else (avail / group.size).coerceIn(px(96), px(220))
+        group.forEachIndexed { gi, t ->
+            val active = t === cur
+            // 雙分頁：前兩格是左右螢幕的分頁，都亮起來（正在操作的那一格框線比較明顯）
+            val slot = pair && gi < 2
+            val cell = LinearLayout(c).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(px(10), 0, px(2), 0)
+                // 雙分頁：正在操作（搖桿、設定頁）的那一格用主題色粗框，另一格只是淡淡的亮底
+                background = if (active && pair) ShellDrawable(d, T.withAlpha(T.ACCENT, 0x48), 10f, T.ACCENT, 2.5f)
+                else if (active) ShellDrawable(d, T.SURFACE_HI, 10f, T.EDGE_STRONG)
+                else if (slot) ShellDrawable(d, T.SURFACE, 10f, T.EDGE)
+                else StateListDrawable().apply {
+                    addState(intArrayOf(android.R.attr.state_pressed), ShellDrawable(d, T.SURFACE, 10f, T.EDGE))
+                    addState(intArrayOf(), ShellDrawable(d, Color.TRANSPARENT, 10f, Color.TRANSPARENT))
+                }
+                isClickable = true
+                setOnClickListener {
+                    val i = Session.browser?.tabs?.indexOf(t) ?: -1
+                    if (i >= 0) Session.browser?.select(i, announce = false)
+                }
+            }
+            val icon = ImageView(c).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
+            cell.addView(icon, LinearLayout.LayoutParams(px(16), px(16)).apply { marginEnd = px(6) })
+            val title = TextView(c).apply {
+                textSize = 12f
+                setTextColor(if (active || slot) T.TEXT else T.TEXT2)
+                if (active && pair) typeface = Typeface.DEFAULT_BOLD
+                isSingleLine = true
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            cell.addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            // 關閉鈕：目前的分頁一定有；其他分頁夠寬時才有（和 Chrome 一樣）
+            if (active || slot || w >= px(120)) {
+                val x = iconBtn("close", L.t("關閉分頁", "关闭标签页", "Close tab"), c, sizeDp = 28, iconDp = 16, quiet = true) {
+                    val i = Session.browser?.tabs?.indexOf(t) ?: -1
+                    if (i >= 0) Session.browser?.closeTab(i)
+                }
+                cell.addView(x, LinearLayout.LayoutParams(px(28), px(28)))
+            }
+            val update = {
+                title.text = t.label
+                val fav = if (t.incognito) null else Favicons.get(t.url)
+                if (fav != null) icon.setImageBitmap(fav) else icon.setImageDrawable(Icon("globe", T.TEXT2, px(16)))
+            }
+            update()
+            stripUpdaters.add(update)
+            strip.addView(cell, LinearLayout.LayoutParams(w, px(34)).apply { setMargins(px(2), 0, px(2), 0) })
+            attachTabDrag(cell, t)
+            if (active) cell.post { pStripScroll?.let { s ->
+                val l = cell.left - px(24)
+                val r = cell.right + px(24)
+                if (l < s.scrollX) s.smoothScrollTo(l, 0) else if (r > s.scrollX + s.width) s.smoothScrollTo(r - s.width, 0)
+            } }
+        }
+    }
+
+    /** 分頁列的分頁按住一下再左右拖：改變分頁順序（雙分頁時拖進前兩格 = 換左右螢幕顯示的分頁）。 */
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
+    private fun attachTabDrag(cell: View, t: Tab) {
+        var downPX = 0f
+        var downX = 0f
+        var dragging = false
+        val slop = android.view.ViewConfiguration.get(cell.context).scaledTouchSlop
+        // 放開後會插進去的位置：一條主題色的直線，雙分頁時再提示會到左／右螢幕
+        val marker = ShellDrawable(density, T.ACCENT, 999f)
+        var markerShown = false
+        var lastSlot = -1
+        fun others(strip: ViewGroup) =
+            (0 until strip.childCount).map { strip.getChildAt(it) }.zip(stripTabs).filter { it.second !== t }
+        fun updateMarker(v: View) {
+            val strip = v.parent as? ViewGroup ?: return
+            val center = v.left + v.translationX + v.width / 2f
+            val list = others(strip)
+            val ni = list.indexOfFirst { (cv, _) -> cv.left + cv.width / 2f > center }.let { if (it < 0) list.size else it }
+            val x = when {
+                list.isEmpty() -> v.left
+                ni < list.size -> list[ni].first.left - dp(2)
+                else -> list.last().first.right + dp(2)
+            }
+            val w = dp(4)
+            marker.setBounds(x - w / 2, v.top - dp(3), x + w / 2, v.bottom + dp(3))
+            if (!markerShown) { strip.overlay.add(marker); markerShown = true }
+            strip.invalidate()
+            if (ni != lastSlot) {
+                lastSlot = ni
+                if (Session.engine.portraitPair && ni < 2) flash(if (ni == 0) L.t("放開 → 左螢幕", "放开 → 左屏幕", "Drop → left screen")
+                    else L.t("放開 → 右螢幕", "放开 → 右屏幕", "Drop → right screen"))
+            }
+        }
+        fun hideMarker(v: View) {
+            if (markerShown) (v.parent as? ViewGroup)?.overlay?.remove(marker)
+            markerShown = false; lastSlot = -1
+        }
+        val start = Runnable {
+            dragging = true
+            cell.isPressed = false
+            cell.parent?.requestDisallowInterceptTouchEvent(true)
+            cell.elevation = dp(6).toFloat()
+            cell.animate().scaleX(1.06f).scaleY(1.06f).setDuration(120).start()
+            cell.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+        }
+        cell.setOnTouchListener { v, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    dragging = false; downX = e.x; downPX = v.left + e.x
+                    v.postDelayed(start, 300); false
+                }
+                MotionEvent.ACTION_MOVE -> if (dragging) {
+                    v.parent?.requestDisallowInterceptTouchEvent(true)
+                    v.translationX = v.left + v.translationX + e.x - downPX
+                    updateMarker(v)
+                    true
+                } else {
+                    if (kotlin.math.abs(e.x - downX) > slop) v.removeCallbacks(start)
+                    false
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    v.removeCallbacks(start)
+                    if (!dragging) false else {
+                        dragging = false
+                        v.isPressed = false
+                        val center = v.left + v.translationX + v.width / 2f
+                        hideMarker(v)
+                        v.animate().cancel()
+                        v.scaleX = 1f; v.scaleY = 1f; v.elevation = 0f; v.translationX = 0f
+                        val strip = v.parent as? ViewGroup
+                        val b = Session.browser
+                        if (strip != null && b != null && e.actionMasked == MotionEvent.ACTION_UP) {
+                            val others = (0 until strip.childCount).map { strip.getChildAt(it) }.zip(stripTabs).filter { it.second !== t }
+                            val next = others.firstOrNull { (cv, _) -> cv.left + cv.width / 2f > center }
+                            if (next != null) b.moveTab(t, next.second, after = false)
+                            else others.lastOrNull()?.let { b.moveTab(t, it.second, after = true) }
+                        }
+                        true
+                    }
+                }
+                else -> false
+            }
+        }
+    }
+
+    /** 工具列展開程度 f（0～1）：往上滑出、內容縮小變淡，網頁畫面跟著往上補。 */
+    private fun setBarFrac(f: Float) {
+        val bar = pBar ?: return
+        val row = pRow ?: return
+        barFrac = f
+        val minVis = barMinVis
+        val t = minVis + (barH - minVis) * f
+        bar.translationY = t - barH
+        // 雙分頁：只有上面那一行變淡，分頁列一直留著
+        val fade = ((f - 0.3f) / 0.7f).coerceIn(0f, 1f)
+        if (minVis > 0) { row.alpha = 1f; pNav?.alpha = fade } else { row.alpha = fade; pNav?.alpha = 1f }
+        if (Session.engine.portraitPair && (f < 0.5f) != stripCompact) refreshTabStrip()
+        // 進度條貼在工具列下緣（收起時貼螢幕頂端）
+        progress.translationY = (t - progress.layoutParams.height).coerceAtLeast(0f)
+        Session.setPortraitInset(top, t)
+    }
+
+    private fun animateBar(show: Boolean) {
+        if (!portrait || pBar == null) return
+        val target = if (show) 1f else 0f
+        // 已經在往那邊動（或已經到了）就不用重來；動畫被中斷、停在半路時要重新開始
+        if (barTarget == target && (barAnim?.isRunning == true || barFrac == target)) return
+        barTarget = target
+        barAnim?.cancel()
+        val now = android.os.SystemClock.uptimeMillis()
+        barGuardUntil = now + 450
+        if (barFrac == target) {
+            if (show) Session.engine.setWebInset(barH)
+            return
+        }
+        // 收起：網頁先變成整個螢幕高，動畫時下面才有內容補上來；展開：動畫完才把網頁變矮
+        if (!show) Session.engine.setWebInset(barMinVis)
+        barAnim = ValueAnimator.ofFloat(barFrac, target).apply {
+            // 剩下的距離越短越快（跟著手指拉到一半放開時，不會突然一下子跳完）
+            duration = ((if (show) 260L else 220L) * kotlin.math.abs(target - barFrac)).toLong().coerceAtLeast(80L)
+            interpolator = T.EASE
+            addUpdateListener { setBarFrac(it.animatedValue as Float) }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(a: android.animation.Animator) {
+                    if (barTarget == 1f && barFrac >= 1f) {
+                        Session.engine.setWebInset(barH)
+                        barGuardUntil = android.os.SystemClock.uptimeMillis() + 350
+                    }
+                }
+            })
+            start()
+        }
+    }
+
+    /**
+     * 網頁捲動（dy > 0 = 往下捲）：往下捲一小段就收起工具列，往上捲一段或回到頂端就叫出來。
+     * touching = 手指拖動／滾輪／手把（一定是使用者自己捲的）；false = 慣性捲動或網頁自己捲。
+     */
+    fun onPortraitScroll(dy: Float, touching: Boolean) {
+        syncFsHidden()
+        if (!portrait || pBar == null || fsHidden || dy == 0f || panelOpen) return
+        val now = android.os.SystemClock.uptimeMillis()
+        if (!touching) {
+            // 手指拖動時以手指為準（網頁本身的捲動事件會重複算）
+            if (fingerDown || now < barGuardUntil) return
+            // 慣性往上捲到頂端：整個叫出來
+            if (dy < 0f && (Session.browser?.web?.scrollY ?: 1) <= 0) { animateBar(true); return }
+        }
+        followBar(dy)
+        // 滾輪、手把、慣性捲動沒有「放開」：停下來一會兒就自動收到底或展開
+        if (!fingerDown) { barHandler.removeCallbacks(snapBar); barHandler.postDelayed(snapBar, 220) }
+    }
+
+    /** 工具列跟著捲動量移動（往下捲 dy > 0 收起），停住就停在那裡。 */
+    private fun followBar(dy: Float) {
+        if (barH <= 0) return
+        // 剛開始往上拉一點點不算（避免手指輕微抖動就動到工具列）
+        scrollAcc = if ((dy > 0f) == (scrollAcc > 0f)) scrollAcc + dy else dy
+        if (kotlin.math.abs(scrollAcc) < dp(6) && (barFrac == 1f || barFrac == 0f)) return
+        lastBarDy = dy
+        val f = (barFrac - dy / barH).coerceIn(0f, 1f)
+        if (f == barFrac) return
+        barAnim?.cancel(); barAnim = null
+        barTarget = -1f
+        // 開始收起：網頁先變成整個螢幕高（只在開始時排版一次，拖動中不再改）
+        if (barFrac >= 1f && f < 1f) {
+            Session.engine.setWebInset(barMinVis)
+            barGuardUntil = android.os.SystemClock.uptimeMillis() + 300
+        }
+        setBarFrac(f)
+    }
+
+    /** 放開／停止捲動：依最後的方向收到底或整個展開。 */
+    private val snapBar = Runnable {
+        if (!portrait || pBar == null || fsHidden) return@Runnable
+        when {
+            barFrac <= 0f -> barTarget = 0f
+            barFrac >= 1f -> { barTarget = -1f; animateBar(true) }
+            else -> animateBar(lastBarDy < 0f)
+        }
+    }
+
+    /** 豎屏時手指放上／離開螢幕（放開時工具列才決定要收起還是展開）。 */
+    fun onPortraitFinger(down: Boolean) {
+        syncFsHidden()
+        fingerDown = down
+        scrollAcc = 0f
+        barHandler.removeCallbacks(snapBar)
+        if (!down) snapBar.run()
+    }
+
+    /** 豎屏時影片全螢幕：工具列收起來，影片用整個螢幕。 */
+    fun onPortraitFullscreen(on: Boolean) {
+        if (!portrait) return
+        fsHidden = on
+        animateBar(!on)
+    }
+
+    /**
+     * 「影片全螢幕、工具列收起」的狀態要跟右螢幕實際顯示的分頁一致：
+     * 雙分頁時全螢幕的分頁被換走、關掉或換到左邊，就不會收到離開全螢幕的通知，工具列會一直叫不出來。
+     */
+    private fun syncFsHidden() {
+        if (!portrait) return
+        val want = Session.browser?.rightScreenFs() == true
+        if (want != fsHidden) onPortraitFullscreen(want)
+    }
+
+    private fun refreshPortraitUrl(url: String) {
+        val v = pUrl ?: return
+        v.text = if (url.isEmpty()) "" else runCatching { Uri.parse(url).host?.removePrefix("www.") }.getOrNull()?.takeIf { it.isNotEmpty() } ?: url
     }
 
     private fun buildSideBar() {
@@ -370,6 +798,7 @@ class BrowserUi(
     private fun refreshSideTabs() {
         val n = Session.browser?.tabs?.size ?: 0
         sideTabsBtn?.text = L.t("分頁", "标签页", "Tabs") + if (n > 0) " $n" else ""
+        pTabs?.text = if (n in 1..99) "$n" else if (n > 99) "∞" else ""
         segLabels.getOrNull(0)?.text = L.t("分頁", "标签页", "Tabs") + if (n > 0) " $n" else ""
     }
 
@@ -404,6 +833,37 @@ class BrowserUi(
     }
 
     private fun buildPanel() {
+        if (portrait) buildPortraitPanelHeader() else buildPanelHeader()
+        buildPanelBody()
+    }
+
+    /**
+     * 豎屏：畫面比較窄，頁籤列（分頁／書籤／歷史／設定）自己佔一整列，文字才不會擠在一起。
+     * 上一頁、下一頁、重新整理在頂端工具列已經有了，這裡不再放。
+     */
+    private fun buildPortraitPanelHeader() {
+        val row1 = hRow()
+        row1.addView(iconBtn("plus", L.t("新分頁", "新标签页", "New tab")) {
+            Session.browser?.newTab(null, switch = true); Session.browser?.home(); closeAll()
+        })
+        row1.addView(iconBtn("incognito", L.t("新無痕分頁", "新无痕标签页", "New incognito tab")) { newIncognitoTab() })
+        row1.addView(urlEdit, LinearLayout.LayoutParams(0, dp(48), 1f).apply { setMargins(dp(6), dp(4), dp(6), dp(4)) })
+        row1.addView(iconBtn("pdf", L.t("開啟 PDF 或文字檔", "打开 PDF 或文本文件", "Open a PDF or text file")) {
+            closeAll(); Session.pickFile()
+        })
+        menuBookmarkBtn = iconBtn("star", L.t("書籤", "书签", "Bookmark")) { addBookmark() }
+        row1.addView(menuBookmarkBtn)
+        row1.addView(iconBtn("close", L.t("關閉", "关闭", "Close")) { closeAll() })
+        panel.addView(row1)
+
+        val row2 = hRow()
+        buildSegments()
+        row2.addView(segFrame, LinearLayout.LayoutParams(0, dp(46), 1f).apply { setMargins(dp(4), dp(8), dp(4), dp(8)) })
+        panel.addView(row2)
+        refreshBookmarkState()
+    }
+
+    private fun buildPanelHeader() {
         // 第一列：導覽圖示、網址、書籤、關閉
         val row1 = hRow()
         row1.addView(iconBtn("back", L.t("上一頁", "上一页", "Back")) { Session.browser?.back() })
@@ -433,7 +893,9 @@ class BrowserUi(
         })
         panel.addView(row2)
         refreshBookmarkState()
+    }
 
+    private fun buildPanelBody() {
         listScroll.addView(listBox, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         listBox.setPadding(dp(4), dp(10), dp(4), dp(44))
         // 上下邊緣淡出：捲動的內容不會被頁籤列和提示列硬切一半
@@ -591,7 +1053,8 @@ class BrowserUi(
         hint(g.keysFor(PadAction.CLICK), L.t("選擇", "选择", "Select"))
         val l = g.keysFor(PadAction.PREV_TAB).substringBefore('/'); val r = g.keysFor(PadAction.NEXT_TAB).substringBefore('/')
         if (l.isNotEmpty() && r.isNotEmpty()) hint("$l $r", L.t("切換頁籤", "切换页签", "Switch section"))
-        hint(g.keysFor(PadAction.MENU), L.t("關閉選單", "关闭菜单", "Close menu"))
+        // 豎屏比較窄：省掉「關閉選單」（右上角有關閉鈕），右邊的「退出應用」才不會被切掉
+        if (!portrait) hint(g.keysFor(PadAction.MENU), L.t("關閉選單", "关闭菜单", "Close menu"))
         // 最右邊：退出應用（兩個螢幕一起關，結束整個程式）；選單每一頁都看得到
         hintBar.addView(View(ctx), LinearLayout.LayoutParams(0, 1, 1f))
         hintBar.addView(btn(L.t("退出應用", "退出应用", "Exit app"), icon = "power", small = true) { Session.exitApp() }.apply {
@@ -619,6 +1082,7 @@ class BrowserUi(
 
     fun onTabsChanged() {
         refreshSideTabs()
+        refreshTabStrip()
         if (panel.visibility != View.VISIBLE || listMode != ListMode.HOME || draggingTab) return
         val b = Session.browser ?: return
         val inc = tabGroupIncognito ?: curIncognito
@@ -800,12 +1264,15 @@ class BrowserUi(
 
     // ---------------- 對外介面 ----------------
 
-    fun onUrl(url: String?) {
+    fun onUrl(url: String?, reveal: Boolean = true) {
         if (url == null) return
         // 無痕說明頁（本機的頁面）網址列留空，和 Chrome 的新分頁一樣
         val shown = if (url == "about:blank" || url.startsWith("data:")) "" else url
+        // 豎屏：換頁時工具列重新出現（和 Safari 一樣）；雙分頁只是換操作的那一邊時不用
+        if (shown != currentUrl && reveal && !fsHidden) animateBar(true)
         currentUrl = shown
         urlEdit.text = shown
+        refreshPortraitUrl(shown)
         refreshIncognitoLook()
         refreshBookmarkState()
         onDesktopModeChanged()
@@ -813,9 +1280,7 @@ class BrowserUi(
 
     /** 目前網頁換成電腦版／手機版（或換頁、換分頁）後，讓設定頁的開關跟上。 */
     fun onDesktopModeChanged() {
-        val toggle = desktopModeToggle ?: return
-        val on = Session.browser?.isDesktop ?: return
-        if (toggle.on != on) toggle.animateTo(on)
+        layoutPickRefresh?.invoke()
     }
 
     private val curIncognito: Boolean get() = Session.browser?.let { it.tabs.isNotEmpty() && it.tab.incognito } == true
@@ -901,10 +1366,29 @@ class BrowserUi(
         if (msg != null) flash(msg) else toast.visibility = View.GONE
     }
 
-    fun onProgress(p: Int) {
-        progress.isIndeterminate = false
-        progress.progress = p
-        progress.visibility = if (p in 1..99) View.VISIBLE else View.GONE
+    /** 網頁載入進度；[left] = true：雙分頁左螢幕的分頁（進度條在左螢幕最上面）。 */
+    fun onProgress(p: Int, left: Boolean = false) {
+        if (left) {
+            // 掛在左螢幕最上面（雙分頁才有；左螢幕換了就換過去）
+            val host = Session.pairLeftHost
+            if (host == null) { leftProgress.visibility = View.GONE; return }
+            if (leftProgress.parent !== host.overlay) {
+                (leftProgress.parent as? ViewGroup)?.removeView(leftProgress)
+                host.overlay.addView(leftProgress, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(4), Gravity.TOP))
+            }
+        }
+        val bar = if (left) leftProgress else progress
+        bar.isIndeterminate = false
+        bar.progress = p
+        bar.visibility = if (p in 1..99) View.VISIBLE else View.GONE
+    }
+
+    /** 雙分頁左螢幕的分頁的載入進度條（不是雙分頁時一直藏著）。 */
+    private val leftProgress = ProgressBar(bottom.context, null, android.R.attr.progressBarStyleHorizontal).apply {
+        max = 100
+        visibility = View.GONE
+        progressTintList = android.content.res.ColorStateList.valueOf(T.ACCENT)
+        progressBackgroundTintList = android.content.res.ColorStateList.valueOf(0x66000000)
     }
 
     private fun showToast() {
@@ -929,13 +1413,15 @@ class BrowserUi(
     }
 
     private fun showMenuBtn() {
-        if (menuBtn.visibility == View.VISIBLE) return
+        if (portrait || menuBtn.visibility == View.VISIBLE) return
         menuBtn.visibility = View.VISIBLE
         menuBtn.scaleX = 0.6f; menuBtn.scaleY = 0.6f; menuBtn.alpha = 0f
         menuBtn.animate().scaleX(1f).scaleY(1f).alpha(0.85f).setDuration(T.DUR + 80).setInterpolator(T.SPRING).start()
     }
 
     fun openMenu(fromPad: Boolean, focusUrl: Boolean) {
+        // 雙分頁：設定頁要放在另一邊螢幕，介面放錯邊時先重建到對的那一邊再打開
+        if (Session.panelHostStale()) { Session.refreshUi { it.openMenu(fromPad, focusUrl) }; return }
         tabGroupIncognito = null
         refreshIncognitoLook()
         closeEditor(blur = false)
@@ -1080,24 +1566,7 @@ class BrowserUi(
             ellipsize = TextUtils.TruncateAt.MIDDLE
             setPadding(dp(12), dp(6), dp(12), dp(4))
         })
-        fun item(icon: String, text: String, f: () -> Unit) {
-            card.addView(LinearLayout(ctx).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                minimumHeight = dp(40)
-                setPadding(dp(12), 0, dp(14), 0)
-                isFocusable = true
-                background = StateListDrawable().apply {
-                    addState(intArrayOf(android.R.attr.state_pressed), ShellDrawable(density, T.SURFACE_HI, 10f))
-                    addState(intArrayOf(android.R.attr.state_focused), ShellDrawable(density, T.SURFACE_HI, 10f, T.FOCUS, 2f))
-                    addState(intArrayOf(), ShellDrawable(density, Color.TRANSPARENT, 10f))
-                }
-                addView(ImageView(ctx).apply { setImageDrawable(Icon(icon, T.TEXT2, dp(18))) }, LinearLayout.LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(12) })
-                addView(TextView(ctx).apply { this.text = text; textSize = 14f; setTextColor(T.TEXT); isSingleLine = true })
-                setOnClickListener { hideLinkMenu(); f() }
-                Motion.polish(this, focusGrow = false)
-            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        }
+        fun item(icon: String, text: String, f: () -> Unit) = menuItem(card, icon, text, f = f)
         if (link != null) {
             item("link", L.t("開啟", "打开", "Open")) { b.openLink(link, 0) }
             item("tabs", if (fromIncognito) L.t("在新的無痕分頁開啟", "在新的无痕标签页打开", "Open in new incognito tab")
@@ -1144,6 +1613,98 @@ class BrowserUi(
         scrim.alpha = 0f
         scrim.animate().alpha(1f).setDuration(T.DUR).setInterpolator(T.EASE).start()
     }
+    /** 浮動小選單的一列（圖示＋文字）；按了先關選單再執行。danger = 紅字（刪除）。 */
+    private fun menuItem(card: LinearLayout, icon: String, text: String, danger: Boolean = false, f: () -> Unit) {
+        val color = if (danger) 0xFFFF6B6B.toInt() else T.TEXT
+        card.addView(LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(40)
+            setPadding(dp(12), 0, dp(14), 0)
+            isFocusable = true
+            background = StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_pressed), ShellDrawable(density, T.SURFACE_HI, 10f))
+                addState(intArrayOf(android.R.attr.state_focused), ShellDrawable(density, T.SURFACE_HI, 10f, T.FOCUS, 2f))
+                addState(intArrayOf(), ShellDrawable(density, Color.TRANSPARENT, 10f))
+            }
+            addView(ImageView(ctx).apply { setImageDrawable(Icon(icon, if (danger) color else T.TEXT2, dp(18))) }, LinearLayout.LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(12) })
+            addView(TextView(ctx).apply { this.text = text; textSize = 14f; setTextColor(color); isSingleLine = true })
+            setOnClickListener { hideLinkMenu(); f() }
+            Motion.polish(this, focusGrow = false)
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+    }
+
+    /**
+     * 書籤頁長按書籤（原地放開）的小選單：開啟、在新分頁開啟、在無痕分頁開啟、重新命名、刪除。
+     * 和長按連結的選單同一種樣式、同一層（手把十字鍵選、確定鍵按、返回鍵關閉），出現在那張書籤旁邊；選單頁不收起。
+     */
+    private fun showBookmarkMenu(bm: Bookmark, anchor: View, onRemove: () -> Unit) {
+        hideLinkMenu(animate = false)
+        val host = panel.parent as? FrameLayout ?: return
+        val b = Session.browser ?: return
+        val scrim = FrameLayout(ctx).apply {
+            setBackgroundColor(0x33000000)
+            isClickable = true
+            setOnClickListener { hideLinkMenu() }
+            elevation = panel.elevation + dp(2)
+        }
+        val card = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            background = ShellDrawable(density, T.solid(0xF8), 16f, T.EDGE_STRONG, sheen = true)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            isClickable = true
+            elevation = dp(8).toFloat()
+        }
+        card.addView(TextView(ctx).apply {
+            text = bm.title.ifBlank { bm.url }
+            textSize = 11f; setTextColor(T.TEXT3); isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(12), dp(6), dp(12), dp(4))
+        })
+        menuItem(card, "link", L.t("開啟", "打开", "Open")) { b.load(bm.url); closeAll() }
+        menuItem(card, "tabs", L.t("在新分頁開啟", "在新标签页打开", "Open in new tab")) {
+            b.newTab(bm.url, switch = true); tabGroupIncognito = false; closeAll()
+        }
+        menuItem(card, "incognito", L.t("在無痕分頁開啟", "在无痕标签页打开", "Open in incognito tab")) {
+            if (!Incognito.supported) flash(L.t("這台裝置的 WebView 版本太舊，不支援無痕分頁", "这台设备的 WebView 版本太旧，不支持无痕标签页", "This device's WebView is too old for incognito tabs"))
+            else { b.newTab(bm.url, switch = true, incognito = true); tabGroupIncognito = true; closeAll() }
+        }
+        menuItem(card, "text", L.t("重新命名", "重命名", "Rename")) { renameBookmark(bm) }
+        menuItem(card, "trash", L.t("刪除書籤", "删除书签", "Delete bookmark"), danger = true) { onRemove() }
+        val cw = dp(232)
+        scrim.addView(card, FrameLayout.LayoutParams(cw, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
+        host.addView(scrim, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        linkSheet = scrim; linkCard = card
+        card.visibility = View.INVISIBLE
+        card.post {
+            // 放在那張書籤卡片的中間偏右；下面放不下就往上
+            val sl = IntArray(2).also { scrim.getLocationInWindow(it) }
+            val al = IntArray(2).also { anchor.getLocationInWindow(it) }
+            val W = scrim.width.toFloat(); val H = scrim.height.toFloat()
+            val ch = card.height.toFloat(); val m = dp(10).toFloat()
+            val ax = (al[0] - sl[0]).toFloat(); val ay = (al[1] - sl[1]).toFloat()
+            val x = ax + anchor.width / 2f - cw / 2f
+            var y = ay + anchor.height * 0.6f
+            if (y + ch > H - m) y = ay + anchor.height * 0.4f - ch
+            card.translationX = x.coerceIn(m, (W - cw - m).coerceAtLeast(m))
+            card.translationY = y.coerceIn(m, (H - ch - m).coerceAtLeast(m))
+            card.visibility = View.VISIBLE
+            card.pivotX = cw / 2f; card.pivotY = 0f
+            card.scaleX = 0.92f; card.scaleY = 0.92f; card.alpha = 0f
+            card.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(T.DUR).setInterpolator(T.EASE).start()
+            if (!card.isInTouchMode) firstFocusable(card)?.requestFocusFromTouch()
+        }
+        scrim.alpha = 0f
+        scrim.animate().alpha(1f).setDuration(T.DUR).setInterpolator(T.EASE).start()
+    }
+
+    /** 返回鍵：有浮動小選單就只關它（回傳 true），不連選單頁一起關。 */
+    fun dismissSheet(): Boolean {
+        if (linkSheet == null) return false
+        hideLinkMenu()
+        return true
+    }
+
     private fun hideLinkMenu(animate: Boolean = true) {
         val s = linkSheet ?: return
         linkSheet = null; linkCard = null
@@ -1423,7 +1984,9 @@ class BrowserUi(
     fun detach() {
         hideIme()
         toast.removeCallbacks(hideToast)
-        listOfNotNull(progress, toast, menuBtn, selectionBar, panel, gapBar, editPanel, sideBar, linkSheet).forEach { (it.parent as? ViewGroup)?.removeView(it) }
+        barAnim?.cancel(); barAnim = null
+        barHandler.removeCallbacks(snapBar)
+        listOfNotNull(progress, leftProgress, toast, menuBtn, selectionBar, panel, gapBar, editPanel, sideBar, linkSheet, pBar).forEach { (it.parent as? ViewGroup)?.removeView(it) }
     }
 
     fun closeAll() {
@@ -1555,14 +2118,27 @@ class BrowserUi(
         val list = Session.prefs.bookmarks()
         // 已經在書籤裡 → 再按一次就取消書籤
         if (list.none { it.url == url }) {
-            list.add(Bookmark(web.title?.takeIf { it.isNotBlank() } ?: url, url))
-            Session.prefs.saveBookmarks(list)
-            flash(L.t("已加入書籤", "已加入书签", "Bookmark added"))
-        } else {
-            list.removeAll { it.url == url }
-            Session.prefs.saveBookmarks(list)
-            flash(L.t("已取消書籤", "已取消书签", "Bookmark removed"))
+            // 先問要存成什麼名字（預填網頁標題）；按取消就不加入
+            val title = web.title?.takeIf { it.isNotBlank() } ?: url
+            showPrompt(L.t("書籤名稱", "书签名称", "Bookmark name"), title, InputType.TYPE_CLASS_TEXT) { text ->
+                val l = Session.prefs.bookmarks()
+                if (l.none { it.url == url }) {
+                    l.add(Bookmark(text.trim().ifEmpty { title }, url))
+                    Session.prefs.saveBookmarks(l)
+                    flash(L.t("已加入書籤", "已加入书签", "Bookmark added"))
+                }
+                bookmarkChanged()
+            }
+            return
         }
+        list.removeAll { it.url == url }
+        Session.prefs.saveBookmarks(list)
+        flash(L.t("已取消書籤", "已取消书签", "Bookmark removed"))
+        bookmarkChanged()
+    }
+
+    /** 書籤加入／取消後：更新星號、跳一下，書籤頁開著就重建。 */
+    private fun bookmarkChanged() {
         refreshBookmarkState()
         menuBookmarkBtn?.let { b -> b.animate().scaleX(1.25f).scaleY(1.25f).setDuration(110).withEndAction {
             b.animate().scaleX(1f).scaleY(1f).setDuration(260).setInterpolator(T.SPRING).start() }.start() }
@@ -1572,7 +2148,7 @@ class BrowserUi(
     /** 換頁：清空清單、切頁籤、捲到頂端。 */
     private fun beginPage(mode: ListMode, seg: Int) {
         listMode = mode
-        desktopModeToggle = null
+        layoutPickRefresh = null
         listBox.removeAllViews()
         setSegment(seg)
         scrollListToTop()
@@ -1838,7 +2414,7 @@ class BrowserUi(
             })
 
     /** 書籤的拖動排序：放開後存檔並重建書籤頁。 */
-    private fun enableBookmarkDrag(bm: Bookmark, frame: FrameLayout, body: View, grid: Boolean) =
+    private fun enableBookmarkDrag(bm: Bookmark, frame: FrameLayout, body: View, grid: Boolean, onRemove: () -> Unit) =
         enableReorderDrag(bm, frame, body, grid, isTab = false,
             onStart = {},
             onDrop = { dragged, after ->
@@ -1853,7 +2429,27 @@ class BrowserUi(
                 }
                 frame.post { if (listMode == ListMode.BOOKMARKS) showBookmarks(animate = false) }
             },
-            onEnd = { if (listMode == ListMode.BOOKMARKS) showBookmarks(animate = false) })
+            onEnd = { if (listMode == ListMode.BOOKMARKS) showBookmarks(animate = false) },
+            onHold = { showBookmarkMenu(bm, frame, onRemove) })
+
+    /** 書籤選單的「重新命名」：輸入框預填原名稱。 */
+    private fun renameBookmark(bm: Bookmark) {
+        showPrompt(L.t("重新命名書籤", "重命名书签", "Rename bookmark"), bm.title.ifBlank { bm.url }, InputType.TYPE_CLASS_TEXT) { text ->
+            val name = text.trim()
+            if (name.isEmpty()) return@showPrompt
+            val l = Session.prefs.bookmarks()
+            val i = l.indexOfFirst { it.url == bm.url && it.title == bm.title }
+            if (i >= 0 && l[i].title != name) {
+                l[i] = Bookmark(name, bm.url)
+                Session.prefs.saveBookmarks(l)
+                flash(L.t("已重新命名", "已重命名", "Renamed"))
+            }
+            if (panel.visibility == View.VISIBLE && listMode == ListMode.BOOKMARKS) showBookmarks(animate = false)
+        }
+    }
+
+    /** 長按拖動時，被拖的卡片是否曾進到別張卡片上（沒有 = 只是長按後放開）。 */
+    private var reorderMovedAway = false
 
     /**
      * 長按開始拖動（分頁、書籤共用）。拖到另一張卡片上時，那張卡片的左邊或右邊（條列是上面或下面）
@@ -1862,6 +2458,7 @@ class BrowserUi(
     private fun enableReorderDrag(
         item: Any, frame: FrameLayout, body: View, grid: Boolean, isTab: Boolean,
         onStart: () -> Unit, onDrop: (dragged: Any, after: Boolean) -> Unit, onEnd: () -> Unit,
+        onHold: (() -> Unit)? = null,
     ) {
         // 插入位置的亮線（平常隱藏）：方塊放在卡片左右兩側的空隙，條列放在上下
         val line = View(ctx).apply {
@@ -1888,6 +2485,7 @@ class BrowserUi(
         var dropped = false
         body.setOnLongClickListener {
             onStart()
+            reorderMovedAway = false
             // 條列：拖動的影子縮小一半、放在手指右邊，不會蓋住卡片上下的亮線
             val shadow = if (grid) View.DragShadowBuilder(frame) else object : View.DragShadowBuilder(frame) {
                 override fun onProvideShadowMetrics(size: android.graphics.Point, touch: android.graphics.Point) {
@@ -1903,8 +2501,9 @@ class BrowserUi(
             if (ok) {
                 frame.alpha = 0.35f
                 val what = if (isTab) L.t("分頁", "标签页", "tab") else L.t("書籤", "书签", "bookmark")
-                flash(if (grid) L.t("拖到${what}的左邊或右邊，亮線處就是新位置", "拖到${what}的左边或右边，亮线处就是新位置", "Drop on the left or right of a $what — the glowing line shows where it goes")
-                    else L.t("拖到${what}的上面或下面，亮線處就是新位置", "拖到${what}的上面或下面，亮线处就是新位置", "Drop above or below a $what — the glowing line shows where it goes"))
+                val tip = if (grid) L.t("拖到${what}的左邊或右邊，亮線處就是新位置", "拖到${what}的左边或右边，亮线处就是新位置", "Drop on the left or right of a $what — the glowing line shows where it goes")
+                    else L.t("拖到${what}的上面或下面，亮線處就是新位置", "拖到${what}的上面或下面，亮线处就是新位置", "Drop above or below a $what — the glowing line shows where it goes")
+                flash(if (onHold == null) tip else tip + L.t("；直接放開開啟選單", "；直接放开打开菜单", "; release for options"))
             } else onEnd()
             ok
         }
@@ -1914,6 +2513,7 @@ class BrowserUi(
             when (e.action) {
                 android.view.DragEvent.ACTION_DRAG_STARTED -> { dropped = false; dragged != null }
                 android.view.DragEvent.ACTION_DRAG_LOCATION -> {
+                    if (dragged != null && dragged !== item) reorderMovedAway = true
                     if (dragged !== item) showLine(if (grid) e.x > v.width / 2f else e.y > v.height / 2f)
                     true
                 }
@@ -1926,7 +2526,14 @@ class BrowserUi(
                 android.view.DragEvent.ACTION_DRAG_ENDED -> {
                     line.visibility = View.GONE
                     // 被拖的那張卡片收到結束：沒放到別的卡片上就恢復（重建頁面）
-                    if (v.alpha < 1f && !dropped) { dropped = true; v.alpha = 1f; v.post { onEnd() } }
+                    if (v.alpha < 1f && !dropped) {
+                        dropped = true; v.alpha = 1f
+                        // 長按後沒拖到別張卡片上就放開 → 書籤的小選單（只有書籤）
+                        // （放在清單外面＝取消拖動，result 是 false，不改名）
+                        val hold = if (!reorderMovedAway && e.result) onHold else null
+                        // 開選單時不重建頁面（重建會捲回頂端，選單就對不到那張書籤）
+                        v.post { if (hold != null) hold() else onEnd() }
+                    }
                     true
                 }
                 else -> true
@@ -2025,7 +2632,7 @@ class BrowserUi(
             FrameLayout.LayoutParams(dp(34), dp(34), if (grid) Gravity.TOP or Gravity.END else Gravity.CENTER_VERTICAL or Gravity.END).apply {
                 setMargins(0, if (grid) dp(6) else 0, dp(8), 0)
             })
-        enableBookmarkDrag(bm, frame, body, grid)
+        enableBookmarkDrag(bm, frame, body, grid, onRemove)
         return frame
     }
 
@@ -2091,6 +2698,8 @@ class BrowserUi(
 
     /** 打開選單面板並顯示 listBox 的某一頁（從網頁或手把觸發時用）。 */
     private fun openPanelPage(fill: () -> Unit) {
+        // 雙分頁：設定頁要放在另一邊螢幕，介面放錯邊時先重建到對的那一邊再打開
+        if (Session.panelHostStale()) { Session.refreshUi { it.openPanelPage(fill) }; return }
         closeEditor(blur = false)
         urlEdit.text = currentUrl
         refreshHelp()
@@ -2233,13 +2842,27 @@ class BrowserUi(
                 if (panel.visibility == View.VISIBLE && listMode == ListMode.SETTINGS) showSettings()
             }
         })
-        // 不用 toggleRow：它按一次就鎖住（busy），而且開關要跟著目前網頁的實際狀態走
-        val deskToggle = ToggleView(ctx, Session.browser?.isDesktop ?: p.desktop)
-        desktopModeToggle = deskToggle
-        row(gen, "desktop", L.t("這個網站用電腦版", "这个网站用电脑版", "Desktop site here"),
-            L.t("每個網站分開記住", "每个网站分开记住", "Remembered per site"), trailing = deskToggle) {
-            Session.browser?.let { it.setDesktop(!it.isDesktop) }
+        // 這個網站的版面：自動／手機版／電腦版（三個選項跟著目前網頁的實際狀態走）
+        val layoutPick = hRow()
+        val layoutModes = listOf(
+            Triple(Prefs.LAYOUT_AUTO, L.t("自動", "自动", "Auto"), "fit"),
+            Triple(Prefs.LAYOUT_MOBILE, L.t("手機", "手机", "Mobile"), "phone"),
+            Triple(Prefs.LAYOUT_DESKTOP, L.t("電腦", "电脑", "Desktop"), "desktop"),
+        )
+        fun fillLayoutPick() {
+            val focused = (0 until layoutPick.childCount).indexOfFirst { layoutPick.getChildAt(it).isFocused }
+            layoutPick.removeAllViews()
+            val cur = Session.browser?.layoutMode ?: Prefs.LAYOUT_AUTO
+            layoutModes.forEach { (m, label, icon) ->
+                layoutPick.addView(choice(label, icon, cur == m) { if (cur != m) Session.browser?.setLayoutMode(m) })
+            }
+            // 用手把選的：重畫後焦點留在同一格
+            if (focused >= 0) layoutPick.getChildAt(focused)?.requestFocus()
         }
+        fillLayoutPick()
+        layoutPickRefresh = { fillLayoutPick() }
+        // 標題要短：右邊三個選項佔掉大部分寬度（自動 = B 站、動畫瘋用電腦版，其他網站雙分頁時用手機版）
+        row(gen, "desktop", L.t("網頁版面", "网页版面", "Layout"), null, trailing = layoutPick)
         valueRow(gen, "width", L.t("電腦版版面寬度", "电脑版页面宽度", "Desktop layout width"), null, { "${p.desktopWidth}px" },
             { Session.browser?.setDesktopWidth((p.desktopWidth - 128).coerceAtLeast(768)) },
             { Session.browser?.setDesktopWidth((p.desktopWidth + 128).coerceAtMost(1920)) })
@@ -2293,6 +2916,53 @@ class BrowserUi(
             L.t("放在上屏左邊，網頁左緣在下屏不會被裁掉", "放在上屏左边，网页左缘在下屏不会被裁掉", "Keeps the page's left edge visible on the bottom screen"), p.sideBar) {
             p.sideBar = !p.sideBar
             Session.main.post { Session.applySideBar { it.reopenSideBarSettings() } }
+        }
+        if (!Session.splitMode) {
+            // 豎屏模式開關只改設定、不立刻轉向：底下「切換方式」那一列滑出／收起（介面不重建）。
+            // 只有關掉時目前正是豎屏，才要轉回橫屏（這時才重建）
+            val ptg = ToggleView(ctx, p.portraitMode)
+            val rotBox = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL; clipChildren = true }
+            // 豎屏模式開著才有：自動（跟著機身方向，系統的「自動旋轉」也要開著；系統設定只讀不改）／手動（長按 Select）
+            fun fillRot() {
+                rotBox.removeAllViews()
+                val sysOn = AutoRotate.systemOn()
+                val rotTrail = hRow()
+                rotTrail.addView(choice(L.t("自動", "自动", "Auto"), "rotate", p.autoRotate) {
+                    if (!p.autoRotate) { Session.setAutoRotate(true); fillRot() } })
+                rotTrail.addView(choice(L.t("手動", "手动", "Manual"), "gamepad", !p.autoRotate) {
+                    if (p.autoRotate) { Session.setAutoRotate(false); fillRot() } })
+                row(rotBox, "rotate", L.t("切換方式", "切换方式", "Rotation"),
+                    when {
+                        p.autoRotate && !sysOn -> L.t("系統的「自動旋轉」關著，要一起開才會轉",
+                            "系统的「自动旋转」关着，要一起开才会转", "System auto-rotate is off; turn it on too")
+                        p.autoRotate -> L.t("跟著機身方向轉", "跟着机身方向转", "Follows the device")
+                        else -> L.t("長按 Select 切換", "长按 Select 切换", "Long-press Select")
+                    },
+                    trailing = rotTrail, captionColor = if (p.autoRotate && !sysOn) T.WARN else T.TEXT3)
+                rotBox.addView(View(ctx).apply { setBackgroundColor(T.GRID) }, 0,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1).apply { setMargins(dp(58), 0, dp(14), 0) })
+            }
+            var busy = false
+            row(dual, "phone", L.t("豎屏模式（實驗性）", "竖屏模式（实验性）", "Portrait mode (experimental)"),
+                L.t("兩個螢幕轉成直的並排，網頁從上屏延伸到下屏；頂端有工具列，往下捲時自動收起",
+                    "两个屏幕转成竖的并排，网页从上屏延伸到下屏；顶部有工具栏，往下滚动时自动收起",
+                    "Both screens turn upright side by side and the page spans them; the toolbar hides as you scroll down"),
+                trailing = ptg) {
+                if (busy) return@row
+                val on = !p.portraitMode
+                ptg.animateTo(on)
+                if (!on && Session.portraitWanted) {
+                    // 正在豎屏：轉回橫屏（介面重建，設定頁重開）
+                    busy = true
+                    listBox.postDelayed({ Session.setPortraitMode(false) { it.reopenSideBarSettings() } }, 220)
+                    return@row
+                }
+                Session.setPortraitMode(on, null)
+                if (on) fillRot()
+                slideOpen(rotBox, on)
+            }
+            dual.addView(rotBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            if (p.portraitMode) fillRot() else rotBox.visibility = View.GONE
         }
 
         if (scrollToMode) {
@@ -2535,6 +3205,9 @@ class BrowserUi(
     }
 
     private var scrollToSide = false
+
+    /** 設定頁正開著（自動轉向重建介面後要重新打開）。 */
+    val settingsShowing: Boolean get() = panel.visibility == View.VISIBLE && listMode == ListMode.SETTINGS
 
     fun reopenSideBarSettings() {
         openMenu(fromPad = false, focusUrl = false)
@@ -3135,6 +3808,41 @@ class BrowserUi(
             busy = true
             tg.animateTo(!tg.on)
             listBox.postDelayed({ onToggle() }, 220)
+        }
+    }
+
+    /** 一塊內容往下滑出（open）／往上收起：高度從 0 長到內容的高度，同時淡入。 */
+    private fun slideOpen(v: View, open: Boolean) {
+        val old = v.tag as? ValueAnimator
+        v.tag = null
+        old?.cancel()
+        val w = (v.parent as? View)?.width?.takeIf { it > 0 } ?: v.width
+        v.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+        val full = v.measuredHeight
+        val from = if (v.visibility == View.VISIBLE) v.height else 0
+        val to = if (open) full else 0
+        v.visibility = View.VISIBLE
+        v.layoutParams.height = from
+        v.requestLayout()
+        v.tag = ValueAnimator.ofInt(from, to).apply {
+            duration = 220
+            interpolator = android.view.animation.DecelerateInterpolator()
+            addUpdateListener {
+                v.layoutParams.height = it.animatedValue as Int
+                v.alpha = if (full > 0) (it.animatedValue as Int).toFloat() / full else 1f
+                v.requestLayout()
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(a: android.animation.Animator) {
+                    if (v.tag !== a) return
+                    v.tag = null
+                    v.alpha = 1f
+                    v.layoutParams.height = ViewGroup.LayoutParams.WRAP_CONTENT
+                    if (!open) v.visibility = View.GONE
+                    v.requestLayout()
+                }
+            })
+            start()
         }
     }
 

@@ -51,8 +51,46 @@ class GamepadController : Choreographer.FrameCallback {
         if (!isPadKey(e)) return false
         val down = e.action == KeyEvent.ACTION_DOWN
         if (down && e.repeatCount > 0) return true
-        handleButton(e.keyCode, down)
+        handleButton(swapThumbs(rotateDpad(e.keyCode)), down)
         return true
+    }
+
+    /** 豎屏順轉（上屏在右）時 L3/R3 對調：R3 = 交換分頁、L3 = 回到頁首；逆轉與橫屏照原設定。 */
+    private fun swapThumbs(code: Int): Int {
+        if (!(Session.engine.portraitTop && Session.prefs.portraitFlip)) return code
+        return when (code) {
+            KeyEvent.KEYCODE_BUTTON_THUMBL -> KeyEvent.KEYCODE_BUTTON_THUMBR
+            KeyEvent.KEYCODE_BUTTON_THUMBR -> KeyEvent.KEYCODE_BUTTON_THUMBL
+            else -> code
+        }
+    }
+
+    // ---- 豎屏：畫面轉了 90 度，十字鍵和搖桿的方向也要跟著轉 ----
+
+    /** 畫面旋轉角度：0 = 沒轉；90 = 上屏在左（機身逆時針轉）；-90 = 上屏在右。 */
+    private val rotation: Int
+        get() = if (Session.engine.portraitTop) (if (Session.prefs.portraitFlip) -90 else 90) else 0
+
+    /** 實體方向（機身座標）→ 畫面方向。 */
+    private fun rotX(x: Float, y: Float) = when (rotation) { 90 -> y; -90 -> -y; else -> x }
+    private fun rotY(x: Float, y: Float) = when (rotation) { 90 -> -x; -90 -> x; else -> y }
+
+    private fun rotateDpad(code: Int): Int {
+        if (rotation == 0) return code
+        val (x, y) = when (code) {
+            KeyEvent.KEYCODE_DPAD_UP -> 0f to -1f
+            KeyEvent.KEYCODE_DPAD_DOWN -> 0f to 1f
+            KeyEvent.KEYCODE_DPAD_LEFT -> -1f to 0f
+            KeyEvent.KEYCODE_DPAD_RIGHT -> 1f to 0f
+            else -> return code
+        }
+        val rx = rotX(x, y); val ry = rotY(x, y)
+        return when {
+            ry < 0f -> KeyEvent.KEYCODE_DPAD_UP
+            ry > 0f -> KeyEvent.KEYCODE_DPAD_DOWN
+            rx < 0f -> KeyEvent.KEYCODE_DPAD_LEFT
+            else -> KeyEvent.KEYCODE_DPAD_RIGHT
+        }
     }
 
     private fun handleButton(code: Int, down: Boolean) {
@@ -64,6 +102,18 @@ class GamepadController : Choreographer.FrameCallback {
             return
         }
         when {
+            // 切換下屏模式的鍵（預設 Select）：短按切換模式、長按切換橫屏／豎屏
+            action == PadAction.TOGGLE_BOTTOM_MODE -> {
+                if (down) {
+                    modeLongFired = false
+                    Session.main.removeCallbacks(modeLong)
+                    Session.main.postDelayed(modeLong, LONG_PRESS_MS)
+                } else {
+                    Session.main.removeCallbacks(modeLong)
+                    if (!modeLongFired) fire(action)
+                    modeLongFired = false
+                }
+            }
             action == PadAction.CLICK -> {
                 if (down) {
                     clickHeld = true; Session.engine.padDown()
@@ -75,6 +125,13 @@ class GamepadController : Choreographer.FrameCallback {
             down -> fire(action)
         }
         ensureLoop()
+    }
+
+    private val LONG_PRESS_MS = 550L
+    private var modeLongFired = false
+    private val modeLong = Runnable {
+        modeLongFired = true
+        Session.togglePortrait()
     }
 
     private fun fire(a: PadAction) {
@@ -102,12 +159,15 @@ class GamepadController : Choreographer.FrameCallback {
             PadAction.PAGE_UP -> b?.web?.pageUp(false)
             PadAction.PAGE_DOWN -> b?.web?.pageDown(false)
             PadAction.SCROLL_TOP -> { eng.resetShift(); b?.web?.pageUp(true) }
+            PadAction.SWAP_PAIR -> if (eng.portraitPair) b?.swapPair() else eng.centerCursor()
             PadAction.TOGGLE_CURSOR -> {
                 eng.cursorVisible = !eng.cursorVisible
                 Session.invalidateScreens()
             }
             PadAction.CENTER_CURSOR -> eng.centerCursor()
             PadAction.TOGGLE_BOTTOM_MODE -> {
+                // 豎屏：在「放大裁切 ↔ 雙分頁」之間切換
+                if (eng.portraitTop) { Session.togglePortraitPair(); return }
                 Session.ui?.toggleBottomMode() ?: run { Session.prefs.bottomCrop = !Session.prefs.bottomCrop }
                 Session.applyBottomMode()
             }
@@ -121,15 +181,20 @@ class GamepadController : Choreographer.FrameCallback {
         ) return false
 
         // lx/ly = 游標用的搖桿、rx/ry = 捲動用的搖桿；「左右搖桿交換」時把實體左右對調
-        val swap = Session.prefs.swapSticks
+        // 逆轉豎屏（上屏在左）：左搖桿捲動左邊（上屏）的網頁、右搖桿控制游標，兩支搖桿的工作對調
+        val swap = Session.prefs.swapSticks xor (Session.engine.portraitTop && !Session.prefs.portraitFlip)
         val cursorAxX = if (swap) MotionEvent.AXIS_Z else MotionEvent.AXIS_X
         val cursorAxY = if (swap) MotionEvent.AXIS_RZ else MotionEvent.AXIS_Y
         val scrollAxX = if (swap) MotionEvent.AXIS_X else MotionEvent.AXIS_Z
         val scrollAxY = if (swap) MotionEvent.AXIS_Y else MotionEvent.AXIS_RZ
-        val nlx = dz(e.getAxisValue(cursorAxX))
-        val nly = dz(e.getAxisValue(cursorAxY))
-        val nhx = tri(e.getAxisValue(MotionEvent.AXIS_HAT_X))
-        val nhy = tri(e.getAxisValue(MotionEvent.AXIS_HAT_Y))
+        val clx = dz(e.getAxisValue(cursorAxX))
+        val cly = dz(e.getAxisValue(cursorAxY))
+        val nlx = rotX(clx, cly)
+        val nly = rotY(clx, cly)
+        val hx = e.getAxisValue(MotionEvent.AXIS_HAT_X)
+        val hy = e.getAxisValue(MotionEvent.AXIS_HAT_Y)
+        val nhx = tri(rotX(hx, hy))
+        val nhy = tri(rotY(hx, hy))
         val lt = max(e.getAxisValue(MotionEvent.AXIS_LTRIGGER), e.getAxisValue(MotionEvent.AXIS_BRAKE))
         val rt = max(e.getAxisValue(MotionEvent.AXIS_RTRIGGER), e.getAxisValue(MotionEvent.AXIS_GAS))
 
@@ -152,8 +217,10 @@ class GamepadController : Choreographer.FrameCallback {
         }
 
         lx = nlx; ly = nly
-        rx = dz(e.getAxisValue(scrollAxX))
-        ry = dz(e.getAxisValue(scrollAxY))
+        val srx = dz(e.getAxisValue(scrollAxX))
+        val sry = dz(e.getAxisValue(scrollAxY))
+        rx = rotX(srx, sry)
+        ry = rotY(srx, sry)
         ensureLoop()
         return true
     }
@@ -174,6 +241,7 @@ class GamepadController : Choreographer.FrameCallback {
         if (clickHeld) { clickHeld = false; Session.engine.padUp() }
         heldScroll.clear()
         lx = 0f; ly = 0f; rx = 0f; ry = 0f
+        Session.main.removeCallbacks(modeLong); modeLongFired = false
     }
 
     fun stop() {
@@ -211,7 +279,7 @@ class GamepadController : Choreographer.FrameCallback {
         if (sv != 0f || sh != 0f) {
             val k = 0.35f * Session.prefs.scrollSpeed * dt
             // AXIS_VSCROLL 正值 = 往上捲，所以往下要取負
-            eng.wheel(sh * k, -sv * k)
+            eng.wheel(sh * k, -sv * k, pad = true)
             active = true
         }
 

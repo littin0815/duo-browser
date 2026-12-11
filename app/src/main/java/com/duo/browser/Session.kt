@@ -246,6 +246,9 @@ object Session {
     private fun keyFor(top: Boolean) =
         if (splitMode) (if (top) SPLIT_TOP else SPLIT_BOTTOM) else (if (top) topDisplay else bottomDisplay)
 
+    /** 設定裡開了豎屏模式（只在真的有兩個螢幕時有效）。 */
+    val portraitWanted: Boolean get() = isReady && prefs.portraitMode && prefs.portrait && !splitMode
+
     fun reportSize(key: Int, w: Int, h: Int, dpi: Int) {
         measured[key] = Measured(w, h, dpi)
         if (!engine.started) scheduleLayout() else scheduleGeometryCheck()
@@ -372,6 +375,7 @@ object Session {
         if (screens[a.displayKey] === a) {
             screens.remove(a.displayKey)
             visible.remove(a.displayKey)
+            AutoRotate.update(visible.isNotEmpty())
         }
         if (lastInput === a) lastInput = null
         if (removedByUser && !closingAll) {
@@ -505,9 +509,13 @@ object Session {
         }
     }
 
+    /** 這個螢幕上 App 的畫面正顯示著（沒被其他 App 或桌面蓋住）。 */
+    fun isShownOn(display: Int): Boolean = display in visible
+
     fun setVisible(a: ScreenActivity, v: Boolean) {
         if (screens[a.displayKey] !== a) return
         if (v) visible.add(a.displayKey) else visible.remove(a.displayKey)
+        AutoRotate.update(visible.isNotEmpty())
         scheduleLayout()
     }
 
@@ -574,7 +582,8 @@ object Session {
             }
         }
 
-        screens.values.forEach { a -> a.allHosts().forEach { it.screen.detach() } }
+        screens.values.forEach { a -> a.allHosts().forEach { it.screen.detach(); it.contentRotation = 0 } }
+        bottomPres?.host?.contentRotation = 0 // 下屏的 Presentation 不在 screens 裡，也要轉回來
         if (bottomPres?.host !== bh) bottomPres?.host?.screen?.detach()
 
         if (th == null && bh == null) {
@@ -599,24 +608,78 @@ object Session {
             browser?.web?.onResume(); paused = false
         }
 
+        // 豎屏：網頁和介面整個轉 90 度畫在橫的上屏上，下屏也轉直，網頁從上屏橫向延伸過去。
+        // 不請系統轉螢幕：RP Duo 的「強制橫屏」開著時系統不會轉，自己轉才每台都有效
+        // 只剩一個螢幕時（另一個回到桌面／關掉）那個螢幕維持豎屏單屏，不轉回橫屏
+        val pMain = th ?: bh
+        val portraitNow = portraitWanted && pMain != null
+        if (portraitNow) {
+            val rot = if (prefs.portraitFlip) -90 else 90
+            val (tw0, th0) = screenSize(top = true)
+            val (bw0, bh0) = screenSize(top = false)
+            val sc = cropScale(tw0, th0, bw0, bh0)
+            if (th != null) {
+                val (hw, hh) = if (th.width > 0) th.width to th.height else screenSize(top = true)
+                th.contentRotation = rot
+                var bw = 0; var bhh = 0
+                if (bh != null) {
+                    val (w, h) = if (bh.width > 0) bh.width to bh.height else screenSize(top = false)
+                    bh.contentRotation = rot
+                    bw = h; bhh = w
+                }
+                engine.setPortrait(true, hh, hw, bw, bhh, prefs.portraitFlip, sc, prefs.portraitPair)
+            } else {
+                // 只有下屏：下屏轉直當主畫面（內容大小和上屏一樣，所以乘上裁切比例）
+                val (w, h) = if (bh!!.width > 0) bh.width to bh.height else screenSize(top = false)
+                bh.contentRotation = rot
+                engine.setPortrait(true, (h * sc).roundToInt(), (w * sc).roundToInt(), 0, 0, prefs.portraitFlip, sc, prefs.portraitPair)
+            }
+        } else engine.setPortrait(false, 0, 0)
         engine.setMode(
             when {
+                portraitNow -> SpanEngine.Mode.TOP
                 th != null && bh != null -> SpanEngine.Mode.DUAL
                 th != null -> SpanEngine.Mode.TOP
                 else -> SpanEngine.Mode.BOTTOM
             }
         )
-        th?.screen?.attach(engine, engine.topRegion)
-        bh?.screen?.attach(engine, engine.bottomRegion)
+        portraitBottom = if (engine.portraitSpan) bh else null
+        // 左螢幕（下屏）：返回手勢只在這裡
+        // 正常方向（上屏在右）左螢幕是下屏；逆轉方向（上屏在左）左螢幕是上屏
+        portraitLeft = when {
+            !portraitNow -> null
+            th == null -> bh?.screen
+            prefs.portraitFlip -> portraitBottom?.screen
+            engine.portraitSpan -> th.screen
+            else -> null
+        }
+        // 右螢幕（只有一個螢幕時就是它自己）：右邊緣也能返回
+        portraitRight = when {
+            !portraitNow -> null
+            th == null -> bh?.screen
+            prefs.portraitFlip -> th.screen
+            else -> portraitBottom?.screen ?: th.screen
+        }
+        if (portraitNow && portraitLeft == null) portraitLeft = portraitRight
+        // 返回手勢一律用 App 自己的（手動、自動都一樣）；系統的在左螢幕左邊緣擋掉，免得返回兩次
+        val exclude = portraitLeft
+        if (backExcluded !== exclude) { backExcluded?.let { engine.excludeSystemBack(it, false) }; backExcluded = exclude }
+        exclude?.let { v -> v.post { if (v === backExcluded) engine.excludeSystemBack(v, true) } }
+        if (portraitNow && th == null) attachPortrait(bh, null) else attachPortrait(th, bh)
 
         // 介面：選單/輸入面板放在下屏（沒有下屏就放上屏），進度條/提示放在上屏（沒有就放下屏）
+        // 豎屏時介面全部在主畫面（上屏；只剩下屏時就是下屏），下屏只顯示網頁
         val info = th ?: bh!!
-        val control = bh ?: th!!
+        // 豎屏時設定頁（選單）放在左螢幕（下屏），沒有延伸到下屏時放在主畫面；
+        // 雙分頁時放在正在操作的分頁的另一邊（操作左邊的分頁 → 放右螢幕）
+        val control = if (portraitNow) wantedPortraitControl(th, pMain!!) else bh ?: th!!
         // 打字用的輸入面板：下屏是 Presentation 時改放上屏。
         // 原因：下屏沒有 App 畫面時，RP Duo 的雙屏助手會在下屏搶走輸入焦點，鍵盤一出現就被收掉。
         val editor = if (th != null && control === bottomPres?.host) th else control
-        if (ui == null || uiInfo !== info || uiControl !== control || uiEditor !== editor) {
+        if (ui == null || uiInfo !== info || uiControl !== control || uiEditor !== editor || uiPortrait != engine.portraitTop || uiBarH != engine.portraitBarH) {
             ui?.detach()
+            uiPortrait = engine.portraitTop
+            uiBarH = engine.portraitBarH
             val u = BrowserUi(info, control, editor, sideHost = th)
             ui = u; uiInfo = info; uiControl = control; uiEditor = editor
             browser?.let { u.onUrl(it.tab.url.ifBlank { it.web.url }) }
@@ -638,7 +701,8 @@ object Session {
         Log.i(TAG, "建立虛擬顯示器：上 ${tw}x$tHeight、下 ${bw}x$bHeight、dpi $dpi")
         engine.start(tw, tHeight, bw, bHeight, prefs.gapPx, dpi,
             cropScale = if (prefs.bottomCrop) cropScale(tw, tHeight, bw, bHeight) else 0f,
-            sideWidth = sideBarWidth(tw, tHeight, bw, bHeight))
+            sideWidth = sideBarWidth(tw, tHeight, bw, bHeight),
+            portraitW = portraitDispWidth(tw, tHeight, bw, bHeight))
         val b = Browser()
         browser = b
         b.start(savedTabs, pendingUrl)
@@ -649,6 +713,153 @@ object Session {
     }
 
     private var tutorialShown = false
+    private var uiPortrait = false
+    private var uiBarH = 0
+
+    /** 豎屏時網頁延伸過去的下屏（沒有延伸 = null）。 */
+    private var portraitBottom: ScreenHost? = null
+    /** 雙分頁時左螢幕的畫面（不是雙分頁時 null）。 */
+    val pairLeftHost: ScreenHost? get() = if (engine.portraitPair) portraitBottom else null
+    private var portraitLeft: ScreenView? = null
+    private var portraitRight: ScreenView? = null
+    private var backExcluded: ScreenView? = null
+
+    /** 這個螢幕可以用 App 返回手勢的邊緣（豎屏：左螢幕的左邊緣、右螢幕的右邊緣；0 = 不用）。 */
+    fun appBackEdges(v: ScreenView): Int =
+        (if (v === portraitLeft) PortraitBack.LEFT else 0) or (if (v === portraitRight) PortraitBack.RIGHT else 0)
+
+    /** 豎屏延伸到的下屏（雙分頁時顯示 pairLeft 那個分頁的螢幕；逆轉方向時它在右邊）。 */
+    fun isPortraitBottom(v: ScreenView): Boolean = portraitBottom?.screen?.let { it === v } == true
+
+    private var lastTopHost: ScreenHost? = null
+
+    /** 豎屏時設定頁要放的螢幕。 */
+    private fun wantedPortraitControl(th: ScreenHost?, pMain: ScreenHost): ScreenHost {
+        lastTopHost = th
+        val pairLeftFocused = engine.portraitPair && browser?.let { b -> b.tabs.isNotEmpty() && b.pairSideOf(b.tab) == true } == true
+        return if (pairLeftFocused && th != null && portraitBottom != null) th else portraitBottom ?: pMain
+    }
+
+    /** 雙分頁換了操作的那一邊，設定頁所在的螢幕已經不對（打開設定頁前要先重建介面）。 */
+    fun panelHostStale(): Boolean {
+        if (!engine.portraitPair || uiControl == null) return false
+        val pMain = lastTopHost ?: portraitBottom ?: return false
+        return wantedPortraitControl(lastTopHost, pMain) !== uiControl
+    }
+
+    private fun attachPortrait(th: ScreenHost?, bh: ScreenHost?) {
+        th?.screen?.attach(engine, engine.topRegion, if (engine.portraitTop) engine.barInset else 0f)
+        if (engine.portraitTop) {
+            if (engine.portraitSpan && bh != null) bh.screen.attach(engine, engine.bottomRegion)
+            else bh?.screen?.detach()
+        } else bh?.screen?.attach(engine, engine.bottomRegion)
+    }
+
+    /** 豎屏需要的虛擬顯示器寬度（豎屏模式關著時 0）。 */
+    private fun portraitDispWidth(tw: Int, th: Int, bw: Int, bh: Int): Int =
+        if (portraitWanted) engine.portraitWidthNeeded(th, bh, cropScale(tw, th, bw, bh)) else 0
+
+    /**
+     * 開關豎屏模式／換方向：重排版面、重建介面（網頁不重新載入）。
+     * 虛擬顯示器不夠寬（App 啟動時豎屏模式還沒開）就重建一次。
+     */
+    fun applyPortrait(afterUi: ((BrowserUi) -> Unit)? = null) {
+        if (engine.started) {
+            // 豎屏和一般模式用的虛擬顯示器大小不同：不合就重建一次（網頁會重新載入，分頁保留）
+            val (tw, th) = screenSize(top = true)
+            val (bw, bh) = screenSize(top = false)
+            val need = portraitDispWidth(tw, th, bw, bh)
+            if (engine.compact != (need > 0) || engine.dispW < need) { rebuild(afterUi); return }
+        }
+        refreshUi(afterUi)
+    }
+
+    /** 長按 Select：橫屏 → 豎屏 → 逆轉豎屏（轉另一個方向）→ 橫屏。 */
+    fun togglePortrait() {
+        // 設定裡豎屏模式關著：不動作（一律橫屏）
+        if (!isReady || splitMode || !prefs.portraitMode) return
+        // 手動切換：設定改成「手動」，之後不再跟著機身方向轉
+        val wasAuto = prefs.autoRotate
+        if (wasAuto) { prefs.autoRotate = false; onAutoRotateChanged() }
+        val next = when (currentOrient()) {
+            AutoRotate.Orient.LANDSCAPE -> AutoRotate.Orient.PORTRAIT
+            AutoRotate.Orient.PORTRAIT -> AutoRotate.Orient.PORTRAIT_REV
+            AutoRotate.Orient.PORTRAIT_REV -> AutoRotate.Orient.LANDSCAPE
+        }
+        setOrient(next, manual = true, note = if (wasAuto) L.t("（改成手動）", "（改成手动）", " (manual)") else "")
+    }
+
+    /** 目前的方向（橫屏／豎屏／逆轉豎屏）。 */
+    fun currentOrient(): AutoRotate.Orient = when {
+        !portraitWanted -> AutoRotate.Orient.LANDSCAPE
+        prefs.portraitFlip -> AutoRotate.Orient.PORTRAIT
+        else -> AutoRotate.Orient.PORTRAIT_REV
+    }
+
+    /** 換方向（manual = 長按 Select 手動換的；false = 自動轉向）。 */
+    fun setOrient(o: AutoRotate.Orient, manual: Boolean, note: String = "") {
+        if (!isReady || splitMode) return
+        if (o == currentOrient()) return
+        val msg: String
+        when (o) {
+            AutoRotate.Orient.PORTRAIT -> { prefs.portrait = true; prefs.portraitFlip = true; msg = L.t("豎屏", "竖屏", "Portrait") }
+            AutoRotate.Orient.PORTRAIT_REV -> { prefs.portrait = true; prefs.portraitFlip = false; msg = L.t("豎屏（逆轉）", "竖屏（反向）", "Portrait (reversed)") }
+            AutoRotate.Orient.LANDSCAPE -> { prefs.portrait = false; prefs.portraitFlip = true; msg = L.t("橫屏", "横屏", "Landscape") }
+        }
+        // 設定頁開著時轉向（例如剛在設定裡選了自動）：介面重建後設定頁也打開回來
+        val reopen = ui?.settingsShowing == true
+        applyPortrait { if (reopen) it.reopenSideBarSettings(); it.flash(msg + note) }
+    }
+
+    /**
+     * 設定裡的「豎屏模式」開關：只改設定，不立刻轉向（手動時長按 Select 才轉，自動時依機身方向）。
+     * 關掉時如果目前是豎屏才轉回橫屏（介面重建）。afterUi：介面重建後要做的事（重新打開設定頁）。
+     */
+    fun setPortraitMode(on: Boolean, afterUi: ((BrowserUi) -> Unit)?) {
+        if (!isReady) return
+        // 版面在 applyPortrait 前後的 compact 判斷都要看 portraitWanted，先把開關和方向一起改好
+        val wasPortrait = portraitWanted
+        prefs.portraitMode = on
+        prefs.portrait = false // 先維持橫屏；自動時之後由感應器決定
+        AutoRotate.update(anyVisible)
+        if (wasPortrait != portraitWanted) {
+            applyPortrait(afterUi)
+        } else {
+            scheduleLayout()
+            ui?.let { afterUi?.invoke(it) }
+        }
+    }
+
+    /** 豎屏模式的切換方式：自動（跟著機身方向）／手動（長按 Select）。 */
+    fun setAutoRotate(auto: Boolean) {
+        if (!isReady) return
+        prefs.autoRotate = auto
+        onAutoRotateChanged()
+    }
+
+    /** 有任何一個螢幕的 App 畫面在前景。 */
+    val anyVisible: Boolean get() = visible.isNotEmpty()
+
+    /** 自動轉向開關（App 或系統的）改變：感應器跟著開關、返回手勢重新決定。 */
+    fun onAutoRotateChanged() {
+        if (!isReady) return
+        AutoRotate.update(anyVisible)
+        scheduleLayout()
+    }
+
+    /** 豎屏時短按 Select：放大裁切 ↔ 雙分頁（網頁不重新載入）。 */
+    fun togglePortraitPair() {
+        prefs.portraitPair = !prefs.portraitPair
+        applyLayout()
+        ui?.flash(if (prefs.portraitPair) L.t("雙分頁", "双标签页", "Two tabs")
+            else L.t("放大裁切", "放大裁切", "Zoom & crop"))
+    }
+
+    /** 豎屏工具列動畫的每一格：畫面往下讓出工具列的高度。 */
+    fun setPortraitInset(host: ScreenHost, t: Float) {
+        engine.setBarInset(t)
+        if (engine.portraitTop) attachPortrait(host, portraitBottom)
+    }
 
     /** 介面語言改變：重建整組介面（網頁、分頁不受影響），再執行 afterUi。 */
     fun refreshUi(afterUi: ((BrowserUi) -> Unit)? = null) {
@@ -814,6 +1025,8 @@ object Session {
 
     fun onBackAction() {
         val u = ui
+        // 浮動小選單開著（例如書籤的長按選單）：只關選單，底下的選單頁留著
+        if (u != null && u.dismissSheet()) return
         if (u != null && u.panelOpen) { u.closeAll(); return }
         if (engine.exitCustomView()) return
         if (engine.dismissPopup()) return

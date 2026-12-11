@@ -44,12 +44,21 @@ class Tab(val web: WebView, val incognito: Boolean = false) {
     var opener: Tab? = null
     /** 啟動時還原、但還沒載入的分頁（切到這個分頁時才載入，App 開啟時不會同時載入所有分頁）。 */
     var pendingLoad = false
+    /**
+     * 畫面重建（轉向、切換模式）時看不到的分頁：先只留著網頁狀態（含上一頁／下一頁），切過去時才還原。
+     * 一起還原的話每個分頁都會重新載入，背景分頁的影片（例如 YouTube）會自己開始播。
+     */
+    var pendingState: android.os.Bundle? = null
     /** 這一頁擋掉的廣告／追蹤請求數（背景執行緒會加）。 */
     val adBlocked = java.util.concurrent.atomic.AtomicInteger()
     /** 目前網頁網址，給背景執行緒的廣告阻擋判斷用。 */
     @Volatile var pageUrl: String? = null
     /** 這個分頁目前用電腦版（true）還是手機版（false）的 User-Agent。 */
     @Volatile var desktop: Boolean = Session.prefs.desktop
+    /** 無痕分頁選的版面（不記在網站上）；null = 自動。 */
+    var layoutOverride: String? = null
+    /** 換了顯示模式後，自動版面還沒跟上（切到這個分頁時才重新載入）。 */
+    var layoutStale = false
     /** 目前用 WebView 原本的身分（不偽裝 Chrome），給有 Cloudflare 驗證的網站用（見 Prefs.siteCompat）。 */
     @Volatile var compat: Boolean = false
     /** 網頁正在「假全螢幕」（雙屏時全螢幕元素只放上屏，見 INJECT_JS）。 */
@@ -90,10 +99,23 @@ class Browser {
     fun start(saved: Bundle?, openUrl: String?) {
         val count = saved?.getInt("tabCount", 0) ?: 0
         if (count > 0) {
+            val cur = saved?.getInt("tabCur", 0) ?: 0
             for (i in 0 until count) {
                 val inc = saved?.getBoolean("inc$i") == true && Incognito.supported
                 val t = newTab(null, switch = false, atEnd = true, incognito = inc)
-                saved?.getBundle("tab$i")?.let { t.web.restoreState(it) }
+                val state = saved?.getBundle("tab$i")?.takeIf { !it.isEmpty }
+                // 只馬上還原正在看的分頁；其他分頁（雙分頁的另一邊在顯示時）才還原
+                val restored = if (state != null && i != cur) {
+                    t.pendingState = state
+                    t.url = saved.getString("url$i").orEmpty()
+                    t.title = saved.getString("title$i").orEmpty()
+                    true
+                } else state?.let { t.web.restoreState(it) } != null
+                // 還沒載入過的分頁（只記了網址）沒有網頁狀態：用網址補回來，切過去時才載入
+                if (!restored) saved?.getString("url$i")?.takeIf { it.isNotBlank() }?.let { u ->
+                    t.url = u; t.pendingLoad = true
+                    t.title = saved.getString("title$i").orEmpty()
+                }
             }
             current = (saved?.getInt("tabCur", 0) ?: 0).coerceIn(0, tabs.size - 1)
         } else {
@@ -123,9 +145,10 @@ class Browser {
         out.putInt("tabCount", tabs.size)
         out.putInt("tabCur", current)
         tabs.forEachIndexed { i, t ->
-            val b = Bundle()
-            t.web.saveState(b)
+            val b = t.pendingState ?: Bundle().also { t.web.saveState(it) }
             out.putBundle("tab$i", b)
+            out.putString("url$i", t.url)
+            out.putString("title$i", t.title)
             out.putBoolean("inc$i", t.incognito) // 只在 App 執行中重建畫面時用（不會寫到磁碟）
         }
     }
@@ -139,7 +162,8 @@ class Browser {
         val w = Session.engine.createWebView(incognito)
         val t = Tab(w, incognito)
         configure(t)
-        val index = if (atEnd || tabs.isEmpty()) tabs.size else current + 1
+        // 雙分頁：新分頁先放在最後，切過去時再放進正在操作的那一格（原本那格的分頁擠到第 3 個）
+        val index = if (atEnd || tabs.isEmpty() || (pairOn && switch)) tabs.size else current + 1
         tabs.add(index, t)
         // 先記下網址：網頁還沒開始載入前存分頁清單，才不會把這個分頁漏掉
         if (url != null) normalize(url).let { t.url = it; loadIn(t, it) }
@@ -147,20 +171,167 @@ class Browser {
         return t
     }
 
+    // ---------------- 雙分頁（豎屏時左右螢幕各顯示一個分頁） ----------------
+    //
+    // 同一組（一般／無痕）的第 1 個分頁 = 左螢幕、第 2 個 = 右螢幕，目前的分頁一定是其中一個（正在操作的那一邊）。
+    // 選其他分頁時放到正在操作的那一格，原本那格的分頁擠到第 3 個。
+
+    private val pairOn: Boolean get() = Session.engine.portraitPair
+
+    private fun group(inc: Boolean) = tabs.filter { it.incognito == inc }
+
+    /**
+     * 分頁列第 1 格 = 實體上左邊的螢幕、第 2 格 = 右邊的螢幕。
+     * 程式裡的 left = 下屏那一邊：正常方向（上屏在右）下屏在左 → 第 1 格；逆轉方向（上屏在左）下屏在右 → 第 2 格。
+     */
+    private val bottomSlot: Int get() = if (prefs.portraitFlip) 0 else 1
+    private val topSlot: Int get() = 1 - bottomSlot
+
+    /** 雙分頁：交換左右兩個螢幕的分頁（目前操作的分頁跟著換過去）。 */
+    fun swapPair() {
+        if (!pairOn || tabs.isEmpty()) return
+        val cur = tab
+        val g = group(cur.incognito).toMutableList()
+        if (g.size < 2) return
+        val a = g[0]; g[0] = g[1]; g[1] = a
+        reorderGroup(cur.incognito, g)
+        current = tabs.indexOf(cur)
+        select(current, announce = false)
+        Session.ui?.flash(L.t("已交換左右分頁", "已交换左右标签页", "Swapped tabs"))
+    }
+
+    /** 依新的順序寫回同一組分頁在 [tabs] 裡的位置（另一組不動）。 */
+    private fun reorderGroup(inc: Boolean, order: List<Tab>) {
+        val pos = tabs.indices.filter { tabs[it].incognito == inc }
+        if (pos.size != order.size) return
+        pos.forEachIndexed { k, p -> tabs[p] = order[k] }
+    }
+
+    /** 把 [t] 放進左（[left]）或右格，原本那格的分頁擠到第 3 個。 */
+    private fun placeInSlot(t: Tab, left: Boolean) {
+        val g = group(t.incognito).toMutableList()
+        if (g.size < 2) return
+        val slot = if (left) bottomSlot else topSlot
+        if (g[slot] === t) return
+        if (g[1 - slot] === t) { g[1 - slot] = g[slot]; g[slot] = t } // 另一格的分頁：兩格交換
+        else {
+            val displaced = g[slot]
+            g.remove(t)
+            g[slot] = t
+            g.add(2, displaced)
+        }
+        reorderGroup(t.incognito, g)
+    }
+
+    /** 雙分頁：顯示目前這組的前兩個分頁（不夠兩個時開首頁補上）。 */
+    private fun showPairNow() {
+        var g = group(tab.incognito)
+        if (g.size < 2) {
+            val cur = tab
+            newTab(prefs.home, switch = false, atEnd = true, incognito = cur.incognito)
+            current = tabs.indexOf(cur)
+            g = group(cur.incognito)
+            if (g.size < 2) { Session.engine.showWebView(web); return }
+        }
+        for (t in g.take(2)) ensureLoaded(t)
+        Session.engine.showPair(g[bottomSlot].web, g[topSlot].web)
+        // 另一邊的分頁也剛顯示出來（目前的分頁由 select 通知）
+        g.take(2).filter { it !== tab }.forEach { it.web.evaluateJavascript("window.__duoShown&&window.__duoShown()", null) }
+    }
+
+    /** 分頁要顯示了：還沒載入的現在載入（或還原畫面重建前的狀態），已經載入的補上版面。 */
+    private fun ensureLoaded(t: Tab) {
+        val st = t.pendingState
+        when {
+            st != null -> {
+                t.pendingState = null
+                if (t.url.isNotBlank()) prepareFor(t, t.url)
+                t.web.restoreState(st)
+            }
+            t.pendingLoad -> { t.pendingLoad = false; loadIn(t, t.url) }
+            else -> fixStaleLayout(t)
+        }
+    }
+
+    /** 進出雙分頁、或螢幕重新排版後，重新顯示目前的分頁。 */
+    fun refreshShown() {
+        if (tabs.isEmpty()) return
+        select(current, announce = false)
+        reapplyAutoLayout() // 自動版面：雙分頁用手機版、其他模式用電腦版
+    }
+
+    /** 雙分頁：手指按到哪一邊的螢幕，那一邊的分頁就變成目前的分頁（網址列、返回等都對它）。 */
+    fun focusPairSide(left: Boolean) {
+        if (!pairOn || tabs.isEmpty()) return
+        val g = group(tab.incognito)
+        if (g.size < 2) return
+        val t = if (left) g[bottomSlot] else g[topSlot]
+        if (t === tab) return
+        current = tabs.indexOf(t)
+        Session.engine.onPairFocusChanged() // 搖桿游標跟著換到這一邊
+        Session.ui?.onUrl(t.url.ifBlank { t.web.url }, reveal = false)
+        Session.ui?.onTabsChanged()
+        persistTabs()
+    }
+
+    /** 網頁縮回最小（原本的大小）。WebView 規定倍率要大於 0.01，用 0.05 一次就會縮到底。 */
+    private fun zoomOutFully(w: WebView) {
+        try { w.zoomBy(0.05f) } catch (_: Exception) {}
+    }
+
+    /** 進度條：雙分頁時左右各自顯示自己那一邊的分頁，否則只顯示目前的分頁。 */
+    fun refreshProgress() {
+        if (tabs.isEmpty()) return
+        val g = if (pairOn) group(tab.incognito) else emptyList()
+        if (g.size >= 2) {
+            Session.ui?.onProgress(g[bottomSlot].web.progress, left = true)
+            Session.ui?.onProgress(g[topSlot].web.progress)
+        } else {
+            Session.ui?.onProgress(0, left = true)
+            Session.ui?.onProgress(tab.web.progress)
+        }
+    }
+
+    /** 右螢幕（有工具列的那個）顯示的分頁正在影片全螢幕。 */
+    fun rightScreenFs(): Boolean {
+        if (tabs.isEmpty()) return false
+        if (!pairOn) return tab.pseudoFs
+        return group(tab.incognito).getOrNull(topSlot)?.pseudoFs == true
+    }
+
+    /** 這個分頁目前顯示在螢幕上（目前的分頁，或雙分頁時另一邊的分頁）。 */
+    private fun isShown(t: Tab): Boolean = isCurrent(t) || pairSideOf(t) != null
+
+    /** 雙分頁時這個分頁在左螢幕（true）、右螢幕（false）；不是雙分頁的那兩格時 null。 */
+    fun pairSideOf(t: Tab): Boolean? {
+        if (!pairOn || t.incognito != tab.incognito) return null
+        val g = group(t.incognito)
+        return when { g.getOrNull(bottomSlot) === t -> true; g.getOrNull(topSlot) === t -> false; else -> null }
+    }
+
     fun select(i: Int, announce: Boolean = true) {
         if (tabs.isEmpty()) return
-        current = i.coerceIn(0, tabs.size - 1)
-        val t = tabs[current]
-        if (t.pendingLoad) {
-            t.pendingLoad = false
-            loadIn(t, t.url)
+        var idx = i.coerceIn(0, tabs.size - 1)
+        if (pairOn) {
+            // 選了不在左右兩格的分頁：放到正在操作的那一格
+            val prev = tabs.getOrNull(current)
+            val t0 = tabs[idx]
+            val g = group(t0.incognito)
+            if (g.size >= 2 && t0 !== g[0] && t0 !== g[1]) {
+                val left = prev != null && prev !== t0 && prev.incognito == t0.incognito && prev === g[bottomSlot]
+                placeInSlot(t0, left)
+                idx = tabs.indexOf(t0)
+            }
         }
-        Session.engine.showWebView(t.web)
+        current = idx
+        val t = tabs[current]
+        ensureLoaded(t)
+        if (pairOn) { showPairNow(); Session.engine.onPairFocusChanged() } else Session.engine.showWebView(t.web)
         t.web.evaluateJavascript("window.__duoShown&&window.__duoShown()", null)
         Session.engine.setViewerOnTop(false)
         Session.engine.resetShift()
         Session.ui?.onUrl(t.url.ifBlank { t.web.url })
-        Session.ui?.onProgress(t.web.progress)
+        refreshProgress()
         Session.ui?.onTabsChanged()
         if (announce) {
             // 位置以同一組（一般／無痕）來算
@@ -188,6 +359,13 @@ class Browser {
         tabs.remove(t)
         tabs.add(tabs.indexOf(target) + if (after) 1 else 0, t)
         current = tabs.indexOf(cur)
+        if (pairOn) {
+            // 雙分頁：前兩格就是左右螢幕，拖動後重新顯示；目前的分頁被拖出去時改成上屏那一邊的分頁
+            val g = group(cur.incognito)
+            if (g.size >= 2 && cur !== g[0] && cur !== g[1]) current = tabs.indexOf(g[topSlot])
+            select(current, announce = false)
+            return
+        }
         persistTabs()
         Session.ui?.onTabsChanged()
     }
@@ -203,6 +381,20 @@ class Browser {
             }
             // 只剩一個無痕分頁：先開一個一般分頁，再關掉它（回到一般模式）
             newTab(prefs.home, switch = false, atEnd = true)
+        }
+        // 雙分頁：關掉左右其中一格時，第 3 個分頁補進那一格，同一邊繼續是目前的分頁
+        val g = group(t.incognito)
+        val side = if (pairOn) g.indexOf(t).takeIf { it in 0..1 } else null
+        if (side != null && g.size >= 3) {
+            val cur = tab
+            val order = ArrayList<Tab>(g)
+            order[side] = g[2]; order[2] = t
+            reorderGroup(t.incognito, order)
+            tabs.remove(t)
+            Session.engine.destroyWebView(t.web)
+            current = tabs.indexOf(if (cur === t) order[side] else cur).coerceAtLeast(0)
+            select(current, announce = false)
+            return
         }
         tabs.removeAt(i)
         Session.engine.destroyWebView(t.web)
@@ -362,7 +554,7 @@ class Browser {
                 if (request.isForMainFrame && request.method == "GET" && !request.isRedirect) {
                     val u = request.url.toString()
                     val s = request.url.scheme?.lowercase()
-                    if ((s == "http" || s == "https") && desktopFor(u) != t.desktop) {
+                    if ((s == "http" || s == "https") && desktopFor(t, u) != t.desktop) {
                         loadIn(t, u)
                         return true
                     }
@@ -423,7 +615,10 @@ class Browser {
 
         w.webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView, newProgress: Int) {
-                if (isCurrent(t)) Session.ui?.onProgress(newProgress)
+                // 雙分頁：兩邊的分頁各自在自己的螢幕顯示進度
+                val side = pairSideOf(t)
+                if (side != null) Session.ui?.onProgress(newProgress, left = side)
+                else if (isCurrent(t)) Session.ui?.onProgress(newProgress)
             }
 
             override fun onReceivedTitle(view: WebView, title: String?) {
@@ -442,6 +637,8 @@ class Browser {
             override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message): Boolean {
                 // 擋掉非使用者觸發的彈出視窗（剛執行腳本指令時例外）
                 if (!isUserGesture && SystemClock.uptimeMillis() > UserScripts.popupAllowedUntil) return false
+                // 雙分頁：新分頁開在連結所在的那一邊螢幕
+                pairSideOf(t)?.let { focusPairSide(it) }
                 // 無痕分頁開出來的新分頁也是無痕（同一個設定檔，Cookie/登入不外洩到一般分頁）
                 val nt = newTab(null, switch = true, incognito = t.incognito)
                 nt.opener = t
@@ -469,7 +666,7 @@ class Browser {
                 // 雙屏時先問網頁要不要改成假全螢幕（影片放上屏、下屏繼續顯示網頁）：
                 // 網頁接手就馬上離開真的全螢幕，網頁收到 fullscreenchange 時換成假全螢幕
                 // （真的全螢幕要等這個畫面放上去才會完成，網頁也才知道是哪個元素，所以先照常顯示）
-                val ask = isCurrent(t) && Session.engine.topRatio() > 0f
+                val ask = isShown(t) && Session.engine.topRatio(t.web) > 0f
                 // 切換過程中螢幕先停在原本的畫面（不讓真的全螢幕、退回網頁這幾個中間畫面閃出來）
                 if (ask) Session.engine.freeze(1500)
                 Session.engine.showCustomView(view, callback)
@@ -540,12 +737,43 @@ class Browser {
     private fun siteOf(url: String?): String? =
         url?.let { Uri.parse(it).host?.lowercase() }?.let { AdBlock.baseDomain(it) }
 
-    /** 這個網址要用電腦版嗎：網站有記錄就照記錄，沒有就用預設。 */
-    fun desktopFor(url: String?): Boolean = siteOf(url)?.let { prefs.siteDesktop(it) } ?: prefs.desktop
+    /**
+     * 自動版面：B 站、動畫瘋不管什麼模式都用電腦版；
+     * 其他網站在雙分頁模式用手機版（一個螢幕的寬度，電腦版字會太小），其他模式用電腦版。
+     */
+    private fun autoDesktop(url: String?): Boolean {
+        val host = url?.let { runCatching { Uri.parse(it).host?.lowercase() }.getOrNull() }
+        if (host != null && (host == "bilibili.com" || host.endsWith(".bilibili.com") || host == "ani.gamer.com.tw")) return true
+        return !Session.engine.portraitPair
+    }
+
+    /** 這個分頁在這個網址用哪一種版面（自動／手機版／電腦版）：無痕分頁只記在分頁上，一般分頁記在網站上。 */
+    fun layoutModeFor(t: Tab, url: String?): String =
+        if (t.incognito) t.layoutOverride ?: Prefs.LAYOUT_AUTO
+        else siteOf(url)?.let { prefs.siteLayout(it) } ?: Prefs.LAYOUT_AUTO
+
+    /** 這個網址要用電腦版嗎：網站有選手機版／電腦版就照選的，自動就依網站和顯示模式決定。 */
+    fun desktopFor(t: Tab, url: String?): Boolean = when (layoutModeFor(t, url)) {
+        Prefs.LAYOUT_MOBILE -> false
+        Prefs.LAYOUT_DESKTOP -> true
+        else -> autoDesktop(url)
+    }
+
+    /** 目前分頁的版面選項（設定頁顯示用）。 */
+    val layoutMode: String get() = layoutModeFor(tab, tab.url.ifBlank { web.url })
 
     /** 在分頁裡載入網址：先依那個網站的記錄換成電腦版或手機版。 */
     private fun loadIn(t: Tab, url: String) {
-        val d = desktopFor(url)
+        prepareFor(t, url)
+        // 先記下目標網址：載入途中切換電腦版時，才知道要用新設定重開哪一頁
+        t.url = url
+        t.web.loadUrl(url)
+    }
+
+    /** 載入 [url] 前：依網站和目前模式選好電腦版／手機版、相容身分。 */
+    private fun prepareFor(t: Tab, url: String) {
+        t.layoutStale = false
+        val d = desktopFor(t, url)
         val c = siteOf(url)?.let { prefs.siteCompat(it) } ?: false
         if (d != t.desktop || c != t.compat) {
             t.desktop = d
@@ -553,9 +781,6 @@ class Browser {
             applyUa(t.web, d, c)
             t.web.settings.textZoom = textZoomFor(t)
         }
-        // 先記下目標網址：載入途中切換電腦版時，才知道要用新設定重開哪一頁
-        t.url = url
-        t.web.loadUrl(url)
     }
 
     /**
@@ -620,27 +845,65 @@ class Browser {
     /** 目前分頁是電腦版嗎。 */
     val isDesktop: Boolean get() = tab.desktop
 
+    /** 手把的「切換電腦版」：直接選成和現在相反的那一版（記在這個網站上）。 */
+    fun setDesktop(on: Boolean) = setLayoutMode(if (on) Prefs.LAYOUT_DESKTOP else Prefs.LAYOUT_MOBILE)
+
     /**
-     * 切換目前網頁的電腦版／手機版：只記在這個網站上（下次開同一個網站照這個設定）。
-     * 沒有記錄的網站一律用預設（電腦版），不會因為在某個網站切成手機版就全部變手機版。
+     * 選目前網站的版面：自動／手機版／電腦版。只記在這個網站上（下次開同一個網站照這個設定），
+     * 無痕分頁只記在這個分頁上（記了就留下去過這個網站的紀錄）。
      */
-    fun setDesktop(on: Boolean) {
+    fun setLayoutMode(mode: String) {
         val t = tab
-        if (t.desktop == on) { Session.ui?.onDesktopModeChanged(); return }
+        val url = t.url.ifBlank { t.web.url }
+        if (t.incognito) t.layoutOverride = mode.takeIf { it != Prefs.LAYOUT_AUTO }
+        else siteOf(url)?.let { prefs.setSiteLayout(it, mode) }
+        val on = desktopFor(t, url)
+        if (t.desktop != on) applyDesktop(t, on)
+        Session.ui?.onDesktopModeChanged()
+        Session.ui?.flash(when (mode) {
+            Prefs.LAYOUT_DESKTOP -> L.t("電腦版網頁", "电脑版网页", "Desktop site")
+            Prefs.LAYOUT_MOBILE -> L.t("手機版網頁", "手机版网页", "Mobile site")
+            else -> L.t("自動版面", "自动版面", "Auto layout") + "：" +
+                (if (on) L.t("電腦版", "电脑版", "desktop") else L.t("手機版", "手机版", "mobile"))
+        })
+    }
+
+    /** 把分頁換成電腦版／手機版並重新載入。 */
+    private fun applyDesktop(t: Tab, on: Boolean) {
         val w = t.web
         val url = t.url.ifBlank { w.url }
         val loading = w.progress < 100
-        // 無痕分頁不記這個網站用哪一版（記了就留下去過這個網站的紀錄）
-        if (!t.incognito) siteOf(url)?.let { prefs.setSiteDesktop(it, on) }
         // 載入中換 UA 會讓 WebView 自己重載一次，再 reload 就變成連續載入兩次（而且可能是舊網址）。
         // 所以先停下來，再用新設定直接開目標網址。（修正來自 PR #1，作者 a770931435）
         if (loading) w.stopLoading()
         t.desktop = on
         applyUa(w, on, t.compat)
         w.settings.textZoom = textZoomFor(t)
-        Session.ui?.onDesktopModeChanged()
         if (loading && !url.isNullOrBlank()) w.loadUrl(url) else w.reload()
-        Session.ui?.flash(if (on) L.t("電腦版網頁", "电脑版网页", "Desktop site") else L.t("手機版網頁", "手机版网页", "Mobile site"))
+    }
+
+    /**
+     * 換了顯示模式（例如進出雙分頁）：自動版面的分頁要換成新模式的版面。
+     * 看得到的分頁馬上重新載入，其他分頁等切過去時才換（不一次重載所有分頁）。
+     */
+    private fun reapplyAutoLayout() {
+        tabs.forEach { t ->
+            if (t.pendingLoad || t.pendingState != null) return@forEach // 還沒載入的分頁載入時就會用新版面
+            val url = t.url.ifBlank { t.web.url }
+            if (url.isNullOrBlank() || !url.startsWith("http")) return@forEach
+            if (desktopFor(t, url) == t.desktop) { t.layoutStale = false; return@forEach }
+            if (isShown(t)) { t.layoutStale = false; applyDesktop(t, !t.desktop) } else t.layoutStale = true
+        }
+        Session.ui?.onDesktopModeChanged()
+    }
+
+    /** 切到之前沒跟上顯示模式的分頁：換成現在該用的版面。 */
+    private fun fixStaleLayout(t: Tab) {
+        if (!t.layoutStale) return
+        t.layoutStale = false
+        val url = t.url.ifBlank { t.web.url }
+        val d = desktopFor(t, url)
+        if (d != t.desktop) applyDesktop(t, d)
     }
 
     fun setDesktopWidth(px: Int) {
@@ -897,6 +1160,8 @@ class Browser {
         fun viewerState(open: Boolean, zoomed: Boolean) {
             Session.main.post {
                 if (!tabs.contains(t)) return@post
+                // 豎屏：網頁放大著開圖片檢視器，圖片會跑到畫面外面：先恢復成原本的大小
+                if (open && Session.engine.portraitSpan) zoomOutFully(t.web)
                 t.web.settings.setSupportZoom(!open)
                 if (isCurrent(t)) Session.engine.setViewerOnTop(open && !zoomed)
             }
@@ -904,29 +1169,46 @@ class Browser {
 
         /** 假全螢幕要佔網頁高度的幾分之幾（= 上屏高度 / 網頁高度）；0 = 不用假全螢幕（不是雙屏）。 */
         @JavascriptInterface
-        fun fsTopRatio(): Float = try { if (isCurrent(t)) Session.engine.topRatio() else 0f } catch (e: Exception) { 0f } // 網頁執行緒，分頁清單可能正在變動
+        fun fsTopRatio(): Float = try { if (isShown(t)) Session.engine.topRatio(t.web) else 0f } catch (e: Exception) { 0f } // 網頁執行緒，分頁清單可能正在變動
+
+        /** 影片假全螢幕時圖片檢視器的範圍（見 SpanEngine.viewerBox）。 */
+        @JavascriptInterface
+        fun viewerBox(): String = try { if (isShown(t)) Session.engine.viewerBox(t.web) else "" } catch (e: Exception) { "" }
 
         /** 雙屏位置（見 SpanEngine.screenGeom）。 */
         @JavascriptInterface
         fun screenGeom(): String = try { if (isCurrent(t)) Session.engine.screenGeom() else "" } catch (e: Exception) { "" }
 
+        /** 假全螢幕影片的左右位置（見 SpanEngine.fsBox）。 */
+        @JavascriptInterface
+        fun fsBox(): String = try { if (isShown(t)) Session.engine.fsBox(t.web) else "" } catch (e: Exception) { "" }
+
         /** 網頁決定要不要接手真的全螢幕（見 onShowCustomView）。 */
         /** 影片全螢幕時在下屏打開圖片檢視器：下屏放大鏡恢復成 1 倍，圖片才在正中間。 */
         @JavascriptInterface
         fun bottomViewer() {
-            Session.main.post { if (isCurrent(t)) Session.engine.resetBottomZoom() }
+            Session.main.post {
+                if (!isShown(t)) return@post
+                Session.engine.resetBottomZoom()
+                // 豎屏：網頁本身放大著的話也恢復原大小，檢視器才會剛好在它的位置
+                if (Session.engine.portraitSpan) zoomOutFully(t.web)
+            }
         }
 
         @JavascriptInterface
         fun fsDecision(take: Boolean) {
-            Session.main.post { if (isCurrent(t)) decideCustom(take) }
+            Session.main.post { if (isShown(t)) decideCustom(take) }
         }
 
         @JavascriptInterface
         fun fsState(on: Boolean) {
             t.pseudoFs = on
             Session.main.post {
-                if (isCurrent(t)) Session.engine.resetShift()
+                if (isShown(t)) Session.engine.resetShift()
+                // 影片的位置和大小不跟著網頁畫面縮放
+                if (on && isShown(t)) Session.engine.resetPageScale()
+                // 豎屏：影片固定在右屏最上面，工具列收起來（雙分頁左螢幕的影片不用）
+                if (isShown(t) && pairSideOf(t) != true) Session.ui?.onPortraitFullscreen(on)
                 // 假全螢幕排好了：等網頁畫出新版面再讓螢幕換過去
                 if (on) Session.engine.unfreeze(250)
             }
@@ -978,7 +1260,13 @@ class Browser {
          * 2. 虛擬顯示器上的 WebView 拿不到系統輸入法 → 偵測使用者點了輸入框，
          *    改在實體螢幕開原生輸入面板，再把文字寫回去。
          */
-        const val INJECT_JS = """
+        /**
+         * 每個網頁開頭注入的腳本。太長了，Java 的字串常數最多 64KB：分成兩段，執行時才接起來
+         * （寫成常數相加的話編譯器會先接成一個常數）。
+         */
+        val INJECT_JS: String by lazy { listOf(INJECT_JS_A, INJECT_JS_B).joinToString("") }
+
+        private const val INJECT_JS_A = """
 (function(){
   if (window.__duoInit) return; window.__duoInit = true;
 
@@ -1033,64 +1321,224 @@ class Browser {
     document.addEventListener('DOMContentLoaded', function(){ fix(); setTimeout(fit, 300); });
     window.addEventListener('load', function(){ fix(); fit(); setTimeout(function(){ fix(); fit(); mo.disconnect(); }, 2000); });
 
-    // 電腦版網頁整個縮小顯示，沉浸式翻譯的懸浮球跟著變得很小：放大 2 倍（貼著螢幕邊緣放大）
+    // 沉浸式翻譯的懸浮球固定大小：不管文字放大、電腦版整頁縮小或兩指縮放，螢幕上看起來都一樣大
+    // （量出懸浮球目前在螢幕上的高度，再縮放成固定高度；貼著螢幕邊緣縮放）
+    var IMT_H = 36; // 沉浸式翻譯懸浮球原本的大小（手機版網頁、文字 100% 時）
     var imtFix = function(){
       var h = document.getElementById('immersive-translate-popup');
       var sr = h && h.shadowRoot;
-      if (!sr || sr.getElementById('duo-imt-scale')) return;
-      var st = document.createElement('style'); st.id = 'duo-imt-scale';
-      st.textContent = '.imt-fb-container{transform:scale(2);transform-origin:right center}' +
+      if (!sr) return;
+      var c = sr.querySelector('.imt-fb-container');
+      var b = c && (c.querySelector('.imt-fb-btn') || c);
+      var bh = b && b.offsetHeight;
+      if (!bh) return;
+      var vv = window.visualViewport, vs = (vv && vv.scale) || 1;
+      var s = Math.round(IMT_H / (bh * vs) * 100) / 100;
+      var t = '.imt-fb-container{transform:scale(' + s + ');transform-origin:right center}' +
         '.imt-fb-container.left{transform-origin:left center}';
-      sr.appendChild(st);
+      var st = sr.getElementById('duo-imt-scale');
+      if (!st) { st = document.createElement('style'); st.id = 'duo-imt-scale'; sr.appendChild(st); }
+      if (st.textContent !== t) st.textContent = t;
     };
     setInterval(imtFix, 1000);
+    if (window.visualViewport) visualViewport.addEventListener('resize', imtFix);
 
-    // B 站播放器的控制列（播放、時間、畫質、倍速、音量、全螢幕…）一樣太小：和 YouTube 一樣放大 1.5 倍。
+    // B 站播放器的控制列（播放、時間、畫質、倍速、音量、全螢幕…）一樣太小：按鈕那一排放大 1.5 倍。
     // 寬度先除以 1.5 再放大，剛好佔滿播放器寬度（放不下的按鈕 B 站會自己收起來）；
-    // 控制列出現時 CC 字幕多往上移，不會被放大的控制列蓋住
+    // 控制列出現時 CC 字幕多往上移，不會被放大的控制列蓋住。
+    // 進度條不能整個放大：B 站用沒放大的寬度換算拖動位置，放大後拖到一半會跳到 3/4（拖動不跟手）。
+    // 進度條只往上移、加粗（只改垂直方向，左右位置照原本換算）
     if (/(^|\.)bilibili\.com$/.test(location.hostname)) {
       var biliBig = function(){
         if (document.getElementById('duo-bili-big')) return;
         var root = document.head || document.documentElement;
         if (!root) { setTimeout(biliBig, 50); return; }
         var s = document.createElement('style'); s.id = 'duo-bili-big';
-        s.textContent = '.bpx-player-container .bpx-player-control-entity{transform:scale(1.5)!important;transform-origin:left bottom!important;width:calc(100% / 1.5)!important}' +
+        s.textContent = '.bpx-player-container .bpx-player-control-bottom{transform:scale(1.5)!important;transform-origin:left bottom!important;width:calc(100% / 1.5)!important}' +
+          '.bpx-player-container .bpx-player-control-top{transform:translateY(-17.5px) scaleY(1.5)!important;transform-origin:left bottom!important}' +
           '.bpx-player-container:not(.bpx-state-no-cursor) .bili-subtitle-x-subtitle-panel-position{transform:translateY(-20px)}';
         root.appendChild(s);
       };
       biliBig();
       document.addEventListener('DOMContentLoaded', biliBig);
+
+      // 假全螢幕期間（影片固定在上屏、下面的網頁照常捲動）：
+      // 1. 網頁捲離播放器時 B 站會自動切成小窗（中間只剩一個大的播放／暫停鈕，控制列叫不出來）→ 擋掉。
+      // 2. B 站用播放器外框原本的位置判斷滑鼠是不是在影片上（還會暫存起來）；網頁捲動後外框跑到畫面外，
+      //    點影片就叫不出控制列 → 外框的位置改回報上屏固定的影片區，並請 B 站重新量一次
+      var biliFs = function(){
+        var p = window.player;
+        if (p && p.requestStatue && !p.__duoMini) {
+          var rs = p.requestStatue;
+          p.requestStatue = function(n){
+            if (n === 3 && window.__duoFsOn && window.__duoFsOn()) return Promise.resolve(); // 3 = 小窗
+            return rs.apply(this, arguments);
+          };
+          p.__duoMini = true;
+        }
+        var c = document.querySelector('.bpx-player-container');
+        if (!c) return;
+        var on = !!(window.__duoFsOn && window.__duoFsOn());
+        if (on === !!c.__duoRect) return;
+        if (on) {
+          c.getBoundingClientRect = function(){
+            var f = document.querySelector('[data-duo-fs]');
+            return Element.prototype.getBoundingClientRect.call(f && c.contains(f) ? f : c);
+          };
+        } else delete c.getBoundingClientRect;
+        c.__duoRect = on;
+        try { p && p.emit('Player_Container_Resize', new CustomEvent('Player_Container_Resize')); } catch (x) {}
+      };
+      ['fullscreenchange', 'webkitfullscreenchange'].forEach(function(n){
+        document.addEventListener(n, function(){ setTimeout(biliFs, 0); }, true);
+      });
+      setInterval(biliFs, 1000);
     }
 
-    // 電腦版 YouTube 整個縮小顯示，播放器底下的控制列（播放、音量、設定、全螢幕…）太小：放大 1.5 倍。
-    // 寬度先減半再放大，剛好佔滿播放器寬度；字幕在控制列出現時多往上移，不會被蓋住。
-    // 放大後放不下：拿掉用不到的「自動播放」開關、劇院模式、迷你播放器、投放按鈕，時間才不會被擠掉
+    // 動畫瘋播放頁：版面寬 1000px 以下時右側欄（彈幕列表等）會被排到影片下方（文字放大 130% 以上就會這樣）。
+    // 640～1000px 時照它自己較窄視窗的比例（影片 65.5%、右側欄 34.5%）維持左右並排。
+    // 它的樣式表在另一個網域，改不到斷點，所以用較高優先權的樣式蓋過去；劇院模式時右側欄本來就藏起來，不受影響
+    if (/(^|\.)ani\.gamer\.com\.tw$/.test(location.hostname)) {
+      var aniCols = function(){
+        if (document.getElementById('duo-ani-cols')) return;
+        var root = document.head || document.documentElement;
+        if (!root) { setTimeout(aniCols, 50); return; }
+        var s = document.createElement('style'); s.id = 'duo-ani-cols';
+        s.textContent = '@media screen and (min-width:640px) and (max-width:1000px){' +
+          '.BH_background .container-player .player .subtitle{position:absolute!important;width:34.5%!important;height:100%!important;left:65.5%!important;top:0!important}' +
+          'body .BH_background .container-player .player .videoframe:not(.vjs-fullwindow){width:65.5%!important}}';
+        root.appendChild(s);
+      };
+      aniCols();
+      document.addEventListener('DOMContentLoaded', aniCols);
+    }
+
+    // 電腦版 YouTube 整個縮小顯示，播放器底下的控制列（播放、音量、設定、全螢幕…）太小：按鈕那一排放大 1.5 倍。
+    // 寬度先除以 1.5 再放大，剛好佔滿播放器寬度；字幕在控制列出現時多往上移，不會被蓋住。
+    // 進度條不能整個放大：拖動時紅點會用沒放大的座標移動，跑得比手指快 1.5 倍（越拉離手指越遠）。
+    // 進度條只往上移（讓出放大後按鈕列多出的高度）、加粗，左右照原本換算。
+    // 放大後放不下：拿掉用不到的「自動播放」開關、劇院模式、迷你播放器、投放按鈕，時間才不會被擠掉。
+    // 放大倍率跟著文字大小調整：電腦版放大文字時版面寬度變窄（1280 ÷ 倍率），整頁本來就放大了，
+    // 再固定放大 1.5 倍會疊在一起（140% 以上按鈕列太寬，最右邊的全螢幕鈕被擠掉）。
+    // 倍率 = 1.5 × 版面寬度 / 1280（1～1.5），螢幕上看起來和 100% 時差不多大；右邊的按鈕（含全螢幕）不被擠掉
     if (/(^|\.)youtube\.com$/.test(location.hostname)) {
+      var ytScale = function(){
+        var dw = 0; try { dw = DuoBridge.desktopWidth(); } catch (x) {}
+        if (!dw) return 1.5;
+        return Math.max(1, Math.min(1.5, 1.5 * innerWidth / 1280));
+      };
       var ytBig = function(){
-        if (document.getElementById('duo-yt-big')) return;
         var root = document.head || document.documentElement;
         if (!root) { setTimeout(ytBig, 50); return; }
-        var s = document.createElement('style'); s.id = 'duo-yt-big';
-        s.textContent = '.html5-video-player .ytp-chrome-bottom{transform:scale(1.5)!important;transform-origin:left bottom!important;width:calc((100% - 24px) / 1.5)!important}' +
-          '.html5-video-player:not(.ytp-autohide) .ytp-caption-window-container{transform:translateY(-30px)}' +
+        var s = document.getElementById('duo-yt-big');
+        if (!s) { s = document.createElement('style'); s.id = 'duo-yt-big'; root.appendChild(s); }
+        var k = Math.round(ytScale() * 100) / 100, up = Math.round((k - 1) * 56), cap = Math.round((k - 1) * 60);
+        var t = '.html5-video-player .ytp-chrome-controls{transform:scale(' + k + ')!important;transform-origin:left bottom!important;width:calc(100% / ' + k + ')!important}' +
+          '.html5-video-player .ytp-progress-bar-container{transform:translateY(-' + up + 'px) scaleY(' + k + ')!important;transform-origin:left bottom!important}' +
+          '.html5-video-player:not(.ytp-autohide) .ytp-caption-window-container{transform:translateY(-' + cap + 'px)}' +
           '.html5-video-player .ytp-autonav-toggle-button-container,.html5-video-player .ytp-autonav-toggle,' +
           '.html5-video-player .ytp-size-button,.html5-video-player .ytp-miniplayer-button,.html5-video-player .ytp-remote-button{display:none!important}' +
-          '.html5-video-player .ytp-time-display{flex-shrink:0!important}';
-        root.appendChild(s);
+          '.html5-video-player .ytp-time-display,.html5-video-player .ytp-right-controls,.html5-video-player .ytp-fullscreen-button{flex-shrink:0!important}' +
+          '.html5-video-player .ytp-left-controls{min-width:0!important;flex-shrink:1!important}' +
+          // 雙欄時播放器窄（放大文字時約 430px），YouTube 會把全螢幕鈕收起來：一定要顯示
+          '.html5-video-player.ytp-xsmall-width-mode .ytp-fullscreen-button{display:inline-block!important}';
+        if (s.textContent !== t) s.textContent = t;
       };
       ytBig();
       document.addEventListener('DOMContentLoaded', ytBig);
+      window.addEventListener('resize', ytBig);
+
+      // 影片頁的雙欄（左影片、右推薦）：YouTube 在網頁寬度 1000px 以下改成單欄。電腦版放大文字是把版面寬度
+      // 除以倍率（1280 ÷ 1.3 ≈ 984），130% 起就變單欄。門檻降到 640px，放大到 200% 也維持雙欄。
+      // 網頁一開始就把「寬度 1000 以上」這個查詢換成 640（YouTube 判斷雙欄用 matchMedia），
+      // 不能事後去改元素：轉向時 YouTube 會改回 1000，兩邊互相改，版面就在單欄／雙欄之間一直閃
+      if (window.matchMedia && !window.matchMedia.__duoCols) {
+        var mm = window.matchMedia;
+        var mmWrap = function(q){
+          if (typeof q === 'string' && q.replace(/\s+/g, '') === '(min-width:1000px)') q = '(min-width: 640px)';
+          return mm.call(window, q);
+        };
+        mmWrap.__duoCols = true;
+        window.matchMedia = mmWrap;
+      }
+      // 影片頁正式內容出來前的骨架：播放器大小由 YouTube 一開始的小腳本算，雙欄門檻是設定值
+      // kevlar_watch_two_column_width_threshold（1000）。130% 時（984px）播放器先排成整個寬度的單欄，
+      // 等正式內容出來才變雙欄。YouTube 建立設定物件 ytcfg 時就接手：門檻暫時改成 640、關掉「小視窗最小
+      // 播放器高度」（不然骨架播放器 640px，比正式頁面大），骨架播放器大小算好就還原，正式頁面照原本的設定排
+      var ytDw = 0; try { ytDw = DuoBridge.desktopWidth(); } catch (x) {}
+      if (location.pathname === '/watch' && ytDw >= 640 && ytDw < 1000 && !('ytcfg' in window)) {
+        var SKEL = { kevlar_watch_two_column_width_threshold: 640, kevlar_watch_flexy_disable_small_window_sizing: true };
+        var cfgVal, cfgOrig = null, cfgDone = false;
+        var cfgFlags = function(){ try { return cfgVal && cfgVal.get('EXPERIMENT_FLAGS'); } catch (x) { return null; } };
+        var cfgApply = function(){
+          var f = cfgFlags(); if (!f || cfgDone) return;
+          if (!cfgOrig) { cfgOrig = {}; for (var k in SKEL) cfgOrig[k] = f[k]; }
+          for (var k2 in SKEL) f[k2] = SKEL[k2];
+        };
+        var cfgObs = null;
+        var cfgRestore = function(){
+          if (cfgDone) return; cfgDone = true;
+          if (cfgObs) cfgObs.disconnect();
+          var f = cfgFlags();
+          if (f && cfgOrig) for (var k in cfgOrig) { if (cfgOrig[k] === undefined) delete f[k]; else f[k] = cfgOrig[k]; }
+        };
+        try {
+          Object.defineProperty(window, 'ytcfg', { configurable: true, enumerable: true,
+            get: function(){ return cfgVal; },
+            set: function(v){
+              cfgVal = v;
+              if (v && typeof v.set === 'function' && !v.set.__duoCols) {
+                var set0 = v.set;
+                var set1 = function(){ var r = set0.apply(this, arguments); cfgApply(); return r; };
+                set1.__duoCols = true;
+                v.set = set1;
+              }
+              cfgApply();
+            } });
+          // 骨架播放器（#player-api）被設定大小後就還原；沒有骨架的話網頁讀完（DOMContentLoaded）時還原
+          cfgObs = new MutationObserver(function(){
+            var a = document.querySelector('#player.skeleton #player-api');
+            if (a && a.style.width) cfgRestore();
+          });
+          var cfgStart = function(){ if (cfgDone) return; if (document.documentElement) cfgObs.observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ['style'] }); else setTimeout(cfgStart, 5); };
+          cfgStart();
+          document.addEventListener('DOMContentLoaded', cfgRestore);
+        } catch (x) {}
+      }
+      // 骨架的其他部分（標題、說明區）用網頁樣式判斷寬度（999px 以下排單欄）：門檻也改成 640。
+      // 每一幀畫面更新前檢查（樣式一載入、還沒畫出來就改好），網頁載入完就停
+      var skelFix = function(){
+        var ss = document.styleSheets;
+        for (var i = 0; i < ss.length; i++) {
+          var s = ss[i];
+          if (s.__duoCols || !s.href || s.href.indexOf('skeleton') < 0) continue;
+          var rs; try { rs = s.cssRules; } catch (x) { s.__duoCols = true; continue; }
+          s.__duoCols = true;
+          for (var j = 0; j < rs.length; j++) {
+            var m = rs[j].media; if (!m) continue;
+            var a = m.mediaText, b = a.replace(/max-width:\s*999px/g, 'max-width: 639px').replace(/min-width:\s*1000px/g, 'min-width: 640px');
+            if (b !== a) m.mediaText = b;
+          }
+        }
+      };
+      var skelEnd = Date.now() + 20000;
+      var skelLoop = function(){ skelFix(); if (Date.now() < skelEnd) requestAnimationFrame(skelLoop); };
+      requestAnimationFrame(skelLoop);
+      document.addEventListener('load', skelFix, true); // <link> 樣式表載入完（捕捉階段才收得到）
+      window.addEventListener('load', function(){ skelFix(); skelEnd = 0; document.removeEventListener('load', skelFix, true); });
 
       // Shorts：原本一則影片幾乎和上下兩個螢幕一樣高，卡在轉軸上。雙屏時把每則縮成上屏高，
       // 每則之間的距離剛好是「上屏頂到下屏頂」：上屏播目前這則，下一則從下屏頂端開始
-      var shortsKey = '';
+      var shortsKey = '', shortsShift = 0;
       var shorts = function(){
         var st = document.getElementById('duo-shorts');
-        var g = '';
-        if (location.pathname.indexOf('/shorts') === 0) { try { g = DuoBridge.screenGeom(); } catch (x) {} }
-        if (!g) { if (st) { st.remove(); shortsKey = ''; } return; }
-        var p = g.split(','), ih = innerHeight;
-        var topCss = ih * +p[0], bStart = ih * +p[1];
+        var off = function(){ if (st) { st.remove(); shortsKey = ''; shortsShift = 0; } };
+        if (location.pathname.indexOf('/shorts') !== 0) { off(); return; }
+        // 只有一個螢幕（另一個螢幕回桌面、雙分頁等）時 g 是空的：不調高度，只做「影片靠左、留言放右邊」
+        var g = ''; try { g = DuoBridge.screenGeom(); } catch (x) {}
+        var dual = !!g;
+        var p = dual ? g.split(',') : [], ih = innerHeight;
+        var topCss = dual ? ih * +p[0] : ih, bStart = dual ? ih * +p[1] : ih;
         var items = document.querySelectorAll('.reel-video-in-sequence-new');
         if (!items.length) return;
         // 目前停在畫面上的那則（頂端在 0 以下最靠近的）決定每則的起點
@@ -1098,24 +1546,40 @@ class Browser {
         for (var i = 0; i < items.length; i++) { var t0 = items[i].getBoundingClientRect().top; if (t0 >= -2) { cur = items[i]; break; } }
         if (!cur) return;
         var T = Math.max(0, cur.getBoundingClientRect().top);
+        var h = Math.round(cur.getBoundingClientRect().height);
         var P = Math.max(300, Math.round(topCss - T - 16));          // 播放器高度：上屏放得下
         var sub = Math.round(ih - 96 - P);
-        if (!st) { st = document.createElement('style'); st.id = 'duo-shorts'; (document.head || document.documentElement).appendChild(st); }
-        var h = Math.round(cur.getBoundingClientRect().height);
-        var key = [ih, p.join(','), Math.round(T), h].join('|');
+        // 影片沒移之前的水平位置也算進去：YouTube 自己改了影片位置（側邊欄開合等）時要重算往左移的距離
+        var key = [ih, innerWidth, dual ? p.join(',') : 'one', Math.round(T), h, Math.round(cur.getBoundingClientRect().left + shortsShift)].join('|');
         if (key === shortsKey) return;
         shortsKey = key;
         var mb = Math.max(16, Math.round(bStart - T - h));
+        // 影片往左靠（不置中）：右邊的留言欄才能放寬。往左移的距離用「沒移之前」的位置算，不然每次算都越移越多
+        var cb = cur.getBoundingClientRect();
+        var host = document.querySelector('ytd-shorts');
+        var leftEdge = (host ? host.getBoundingClientRect().left : 0) + 16;
+        var newShift = Math.max(0, Math.round(cb.left + shortsShift - leftEdge));
+        var dShift = newShift - shortsShift;
         // 留言等面板：YouTube 在窄畫面會把它疊在影片下面（還會把影片調暗）。改成和一般電腦版一樣放在影片右邊，
         // 高度和影片相同，都在上屏
-        var cb = cur.getBoundingClientRect(), right = cb.right;
+        var right = cb.right;
         cur.querySelectorAll('button,[role="button"]').forEach(function(b){ var r = b.getBoundingClientRect(); if (r.width > 0 && r.right > right) right = r.right; });
-        right = Math.round(right + 12);
-        var pw = Math.max(280, Math.min(480, innerWidth - right - 12));
+        right = Math.round(right - dShift + 12);
+        // 只有一個螢幕而且右邊放不下留言欄（豎屏的窄畫面）：照 YouTube 原本的排法
+        if (!dual && innerWidth - right - 12 < 320) { off(); shortsKey = key; return; }
+        if (!st) { st = document.createElement('style'); st.id = 'duo-shorts'; (document.head || document.documentElement).appendChild(st); }
+        var pw = Math.max(280, innerWidth - right - 12);
         if (right + pw > innerWidth) right = Math.max(0, innerWidth - pw);
-        st.textContent = 'ytd-shorts{--ytd-shorts-player-height-subtraction:' + sub + 'px!important}' +
-          '.reel-video-in-sequence-new{margin-bottom:' + mb + 'px!important}' +
-          'ytd-shorts #anchored-panel{position:fixed!important;left:' + right + 'px!important;top:' + Math.round(T) + 'px!important;' +
+        shortsShift = newShift;
+        // YouTube 另外規定播放器最小 576px 高（--ytd-reels-min-height），上屏放不下：最小高度也改成算出來的高度
+        // 只有上屏時（橫屏約 554px 高）也一樣放不下：最小高度改成畫面放得下的高度
+        st.textContent = (dual ? 'ytd-shorts{--ytd-shorts-player-height-subtraction:' + sub + 'px!important;--ytd-reels-min-height:' + P + 'px!important}' :
+            'ytd-shorts{--ytd-reels-min-height:' + Math.min(576, P) + 'px!important}') +
+          '.reel-video-in-sequence-new{' + (dual ? 'margin-bottom:' + mb + 'px!important;' : '') + 'translate:-' + shortsShift + 'px 0!important}' +
+          // 輪播底下墊著的縮圖（播放器蓋在上面）也一起往左移，不然原本置中的位置會露出一份模糊的影片畫面
+          '.ytdShortsCarouselSlide{translate:-' + shortsShift + 'px 0!important}' +
+          // 留言等面板真的打開時才放到影片右邊；沒打開時不撐大小（不然會畫出一個空的框）
+          'ytd-shorts #anchored-panel:has([visibility="ENGAGEMENT_PANEL_VISIBILITY_EXPANDED"]){position:fixed!important;left:' + right + 'px!important;top:' + Math.round(T) + 'px!important;' +
           'width:' + pw + 'px!important;height:' + h + 'px!important;max-height:' + h + 'px!important;bottom:auto!important;right:auto!important;' +
           'transform:none!important;z-index:3000!important}' +
           'ytd-shorts #anchored-panel ytd-engagement-panel-section-list-renderer{width:100%!important;height:100%!important;max-height:100%!important}' +
@@ -1143,6 +1607,84 @@ class Browser {
     if (document.documentElement) add(); else document.addEventListener('DOMContentLoaded', add);
   })();
 
+  // 手指點影片播放器：電腦版播放器（B 站、動畫瘋）只在滑鼠移動時叫出播放工具列，手指點沒反應
+  // （全螢幕鈕也按不到）。點完在同一個位置補兩下滑鼠移動，工具列就會出來
+  document.addEventListener('pointerup', function(e){
+    if (!e.isTrusted || e.pointerType !== 'touch') return;
+    var t = e.target, el = t, ok = false;
+    for (var i = 0; el && el.nodeType === 1 && i < 5; i++, el = el.parentElement) {
+      if (el.tagName === 'VIDEO' || (el.querySelector && el.querySelector('video'))) { ok = true; break; }
+    }
+    if (!ok) return;
+    var x = e.clientX, y = e.clientY;
+    setTimeout(function(){
+      [[x, y], [x + 2, y + 1]].forEach(function(p){
+        var o = {bubbles: true, cancelable: true, clientX: p[0], clientY: p[1], view: window};
+        try { t.dispatchEvent(new PointerEvent('pointermove', Object.assign({pointerType: 'mouse', isPrimary: true}, o))); } catch (x2) {}
+        try { t.dispatchEvent(new MouseEvent('mousemove', o)); } catch (x2) {}
+      });
+    }, 60);
+  }, true);
+
+  // 手把游標閒置藏起來時 App 呼叫：游標停在正在播放的影片上（例如控制列上）的話，
+  // 對游標底下的元素和它所有上層補送「滑鼠離開網頁」的事件，播放器（B 站、動畫瘋）才會把控制列收起
+  (function(){
+    var mx = -1, my = -1, left = false;
+    var fire = function(el, n, bub, x, y){
+      var o = {clientX: x, clientY: y, view: window, relatedTarget: null};
+      try { el.dispatchEvent(n.indexOf('pointer') === 0
+        ? new PointerEvent(n, Object.assign({bubbles: bub, pointerType: 'mouse', isPrimary: true, pointerId: 1}, o))
+        : new MouseEvent(n, Object.assign({bubbles: bub}, o))); } catch (x2) {}
+    };
+    // 一次觸發 out/over（會冒泡）和 leave/enter（游標底下的元素和所有上層各一次）
+    var cross = function(t, x, y, out){
+      fire(t, out ? 'pointerout' : 'pointerover', true, x, y); fire(t, out ? 'mouseout' : 'mouseover', true, x, y);
+      for (var el = t; el && el.nodeType === 1; el = el.parentElement) {
+        fire(el, out ? 'pointerleave' : 'pointerenter', false, x, y); fire(el, out ? 'mouseleave' : 'mouseenter', false, x, y);
+      }
+    };
+    document.addEventListener('mousemove', function(e){
+      if (!e.isTrusted) return;
+      mx = e.clientX; my = e.clientY;
+      // 補送過「離開」：瀏覽器自己不知道，游標回來時要補「進入」，懸停選單和控制列才會照常
+      if (left) { left = false; var t = document.elementFromPoint(mx, my); if (t) cross(t, mx, my, false); }
+    }, true);
+    window.__duoLeaveVideo = function(){
+      if (mx < 0) return;
+      var x = mx, y = my;
+      // 只管播放器大小的影片（至少半個畫面寬）：縮圖上滑過去才播的預覽影片不要動
+      var on = [].some.call(document.querySelectorAll('video'), function(v){
+        if (v.paused) return false;
+        var r = v.getBoundingClientRect();
+        return r.width >= innerWidth / 2 && x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+      });
+      if (!on) return;
+      mx = my = -1;
+      var t = document.elementFromPoint(x, y); if (!t) return;
+      left = true;
+      cross(t, x, y, true);
+    };
+  })();
+
+  // 重新整理後影片不要自動播放：使用者按一下（手指、游標）或按鍵之前，網頁自己開始播放的影片都暫停。
+  // 不改寫 play()（YouTube 的防機器人檢查會發現），只在影片開始播放時暫停
+  (function(){
+    var nav = null; try { nav = performance.getEntriesByType('navigation')[0]; } catch (x) {}
+    var reload = nav ? nav.type === 'reload' : !!(performance.navigation && performance.navigation.type === 1);
+    if (!reload) return;
+    var blocked = true, EV = ['pointerdown', 'keydown', 'touchstart', 'mousedown'];
+    function unblock(e){
+      if (!e.isTrusted) return;
+      blocked = false;
+      EV.forEach(function(n){ window.removeEventListener(n, unblock, true); });
+    }
+    EV.forEach(function(n){ window.addEventListener(n, unblock, true); });
+    document.addEventListener('play', function(e){
+      var v = e.target;
+      if (blocked && v && v.tagName === 'VIDEO') { try { v.pause(); } catch (x) {} }
+    }, true);
+  })();
+
   // 視窗真正的高度（下屏檢視器期間 window.innerHeight 會被暫時改成下屏的高度）
   var IHD = Object.getOwnPropertyDescriptor(window, 'innerHeight');
   window.__duoIH = function(){ try { return IHD && IHD.get ? IHD.get.call(window) : innerHeight; } catch (x) { return innerHeight; } };
@@ -1152,24 +1694,43 @@ class Browser {
   // PhotoSwipe 用 window.innerHeight 當畫面高度：開著時暫時回報下屏的高度，圖片就會符合下屏
   if (window.top === window) {
     var vState = '', bv = null;
+    var IWD = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+    var ECW = Object.getOwnPropertyDescriptor(Element.prototype, 'clientWidth');
     function bvOff(){
       if (!bv) return;
       if (IHD) { try { Object.defineProperty(window, 'innerHeight', IHD); } catch (x) {} }
+      if (bv.w != null) {
+        if (IWD) { try { Object.defineProperty(window, 'innerWidth', IWD); } catch (x) {} }
+        try { delete document.documentElement.clientWidth; } catch (x) {}
+      }
       if (bv.el && bv.el.isConnected) ['position', 'top', 'left', 'width', 'height', 'bottom', 'right', 'z-index'].forEach(function(k){ bv.el.style.removeProperty(k); });
       bv = null;
       window.dispatchEvent(new Event('resize'));
     }
     function bvOn(el){
       var g = ''; try { g = DuoBridge.screenGeom(); } catch (x) {}
-      if (!g) { bvOff(); return; }
-      var p = g.split(','), ih = __duoIH();
-      var top = Math.round(ih * +p[1]), h = Math.round(ih * (+p[2] - +p[1]));
-      if (bv && bv.el === el && bv.top === top && bv.h === h) return;
+      var ih = __duoIH(), top, h, left = 0, w = null;
+      if (g) {
+        var p = g.split(',');
+        top = Math.round(ih * +p[1]); h = Math.round(ih * (+p[2] - +p[1]));
+      } else {
+        // 豎屏：放大裁切時放滿左螢幕，雙分頁時放在影片以外的地方
+        var vb = ''; try { vb = DuoBridge.viewerBox(); } catch (x) {}
+        if (!vb) { bvOff(); return; }
+        var de = document.documentElement, b = vb.split(','), iw = Math.max(ECW.get.call(de) || innerWidth, de.scrollWidth || 0);
+        left = Math.round(iw * +b[0]); top = Math.round(ih * +b[1]); w = Math.round(iw * +b[2]); h = Math.round(ih * +b[3]);
+      }
+      if (bv && bv.el === el && bv.top === top && bv.h === h && bv.left === left && bv.w === w) return;
       // 剛打開檢視器：下屏的放大鏡恢復成 1 倍，圖片才會在下屏正中間
       if (!bv) { try { DuoBridge.bottomViewer(); } catch (x) {} }
-      bv = {el: el, top: top, h: h};
+      bv = {el: el, top: top, h: h, left: left, w: w};
       try { Object.defineProperty(window, 'innerHeight', {get: function(){ return bv ? bv.h : __duoIH(); }, configurable: true}); } catch (x) {}
-      var set = {position: 'fixed', top: top + 'px', left: '0', right: 'auto', bottom: 'auto', width: '100vw', height: h + 'px', 'z-index': '2147483647'};
+      if (w != null) {
+        // 檢視器用網頁寬度排圖片：開著時回報檢視器的寬度
+        try { Object.defineProperty(window, 'innerWidth', {get: function(){ return bv && bv.w != null ? bv.w : (IWD && IWD.get ? IWD.get.call(window) : 0); }, configurable: true}); } catch (x) {}
+        try { Object.defineProperty(document.documentElement, 'clientWidth', {get: function(){ return bv && bv.w != null ? bv.w : ECW.get.call(this); }, configurable: true}); } catch (x) {}
+      }
+      var set = {position: 'fixed', top: top + 'px', left: left + 'px', right: 'auto', bottom: 'auto', width: w != null ? w + 'px' : '100vw', height: h + 'px', 'z-index': '2147483647'};
       for (var k in set) el.style.setProperty(k, set[k], 'important');
       window.dispatchEvent(new Event('resize'));
       [300, 800].forEach(function(ms){ setTimeout(function(){ window.dispatchEvent(new Event('resize')); }, ms); });
@@ -1197,7 +1758,10 @@ class Browser {
       return true;
     };
   }
+"""
 
+        /** [INJECT_JS] 的後半段（同一個函式裡面，接在前半段後面）。 */
+        private const val INJECT_JS_B = """
   // 雙屏時網頁要求全螢幕（例如 YouTube 影片）：改成「假全螢幕」，把那個元素固定在上屏，
   // 下屏繼續顯示網頁（留言等）。真的全螢幕時整個網頁只剩影片，下屏會全黑。
   //
@@ -1209,7 +1773,16 @@ class Browser {
     var EXITS = ['exitFullscreen', 'webkitExitFullscreen', 'webkitCancelFullScreen'];
     // fs = 實際固定在上屏的元素（document.fullscreenElement 回報這個）；asked = 網頁要求全螢幕的元素。
     // 電腦版 YouTube 要求 <html>、實際固定播放器；回報 <html> 的話 YouTube 會換成自己的全螢幕版面（下屏全黑）
-    var fs = null, asked = null, st = null, ph = null, r = 0;
+    var fs = null, asked = null, st = null, ph = null, r = 0, pbox = false, T = 0, Lpx = 0, bot = false, enteredAt = 0;
+    // 網頁寬度（不經過圖片檢視器暫時改寫的 clientWidth）
+    var CWD = Object.getOwnPropertyDescriptor(Element.prototype, 'clientWidth');
+    // 網站有最小寬度（例如 B 站 1100px）比版面寬度寬時，沒放大的畫面寬度 = 網頁內容的寬度：
+    // 用版面寬度（1080）算，會以為網頁被放大了，影片被推歪、捲動時一直被重新定位而閃動
+    function cw(){
+      var d = document.documentElement, w = 0;
+      try { w = CWD.get.call(d) || innerWidth; } catch (x) { w = innerWidth; }
+      return Math.max(w, d.scrollWidth || 0);
+    }
     var ELP = ['fullscreenElement', 'webkitFullscreenElement', 'webkitCurrentFullScreenElement'];
     var BP = ['fullscreen', 'webkitIsFullScreen'];
     function ratio(){ try { return +DuoBridge.fsTopRatio() || 0; } catch (x) { return 0; } }
@@ -1224,22 +1797,38 @@ class Browser {
     function css(e){
       if (e) { r = ratio(); if (!(r > 0 && r < 1)) { exit(); return; } } // 視窗大小變了（例如切換成單屏）
       var h = fsH();
+      // 豎屏放大裁切：影片只放在右屏那一塊（左緣、寬度依原生給的比例）
+      // 寬度用網頁內容的寬度（B 站最小 1100px，比版面寬度 100vw 寬：用 100vw 右邊會空一條）
+      var bx = '', L = '0', W = cw() + 'px';
+      try { bx = DuoBridge.fsBox(); } catch (x) {}
+      Lpx = 0; bot = false;
+      if (bx) { var q = bx.split(','), iw = cw(); Lpx = Math.round(iw * +q[0]); L = Lpx + 'px'; W = Math.round(iw * +q[1]) + 'px'; bot = q[2] === '1'; }
+      pbox = !!bx;
+      // 放最下面：影片底部對齊網頁可見範圍的底部；原本播放器那一塊縮成 0，網頁內容從最上面開始，
+      // 網頁最後面補一塊和影片一樣高的空白，捲到底時最後的內容不會被影片蓋住
+      T = bot ? Math.max(0, __duoIH() - h) : 0;
+      var gh = bot ? 0 : h;
+      var sp = document.getElementById('duo-fs-sp');
+      if (bot && document.body) {
+        if (!sp) { sp = document.createElement('div'); sp.id = 'duo-fs-sp'; document.body.appendChild(sp); }
+        sp.style.cssText = 'display:block!important;width:1px;height:' + h + 'px';
+      } else if (sp) sp.remove();
       // 選擇器加重權重：網頁自己也有 !important 的規則（例如 YouTube 的 overflow:visible!important）
       var S = ':root [data-duo-fs][data-duo-fs]';
-      st.textContent = S + '{position:fixed!important;left:0!important;top:0!important;right:auto!important;bottom:auto!important;' +
-        'width:100vw!important;max-width:none!important;min-width:0!important;height:' + h + 'px!important;max-height:none!important;min-height:0!important;' +
+      st.textContent = S + '{position:fixed!important;left:' + L + '!important;top:' + T + 'px!important;right:auto!important;bottom:auto!important;' +
+        'width:' + W + '!important;max-width:none!important;min-width:0!important;height:' + h + 'px!important;max-height:none!important;min-height:0!important;' +
         'margin:0!important;transform:none!important;z-index:2147483647!important;background:#000!important;overflow:hidden!important}' +
         // 播放器會依整個視窗的大小排影片（例如 YouTube）：影片直接填滿上屏
-        S + ' video{width:100vw!important;height:' + h + 'px!important;left:0!important;top:0!important;object-fit:contain!important}' +
+        S + ' video{width:' + W + '!important;height:' + h + 'px!important;left:0!important;top:0!important;object-fit:contain!important}' +
         S + ' [data-duo-fs-fit][data-duo-fs-fit]{height:' + h + 'px!important;max-height:' + h + 'px!important;min-height:0!important}' +
         ':root [data-duo-fs-anc][data-duo-fs-anc]{z-index:2147483647!important}' +
         // YouTube 的「電影燈光效果」光暈比播放器大一圈，會露到下屏最上面
         '#cinematics,#cinematics-container{display:none!important}' +
-        '#duo-fs-ph{display:block!important;width:100%;height:' + h + 'px}';
-      if (ph) ph.style.height = h + 'px';
+        '#duo-fs-ph{display:block!important;width:100%;height:' + gh + 'px}';
+      if (ph) ph.style.height = gh + 'px';
       // 重要的幾項也直接寫在元素上（!important）：有的網站（例如 B 站直播）收到 fullscreenchange 後
       // 會加上自己的全螢幕 class，裡面的 !important 規則權重比樣式表高
-      pin(fs, {position: 'fixed', left: '0', top: '0', right: 'auto', bottom: 'auto', width: '100vw', 'max-width': 'none',
+      pin(fs, {position: 'fixed', left: L, top: T + 'px', right: 'auto', bottom: 'auto', width: W, 'max-width': 'none',
         'min-width': '0', height: h + 'px', 'max-height': 'none', 'min-height': '0', margin: '0', transform: 'none',
         'z-index': '2147483647', overflow: 'hidden'});
       extras();
@@ -1253,9 +1842,12 @@ class Browser {
     function counterZoom(){
       if (!fs || !vv) return;
       // 相對放大倍率 = 版面寬度 / 目前看得到的寬度（電腦版網頁本來就縮小顯示，vv.scale 不是從 1 開始）
-      var lw = document.documentElement.clientWidth || innerWidth;
+      var lw = cw();
       var s = vv.width > 0 ? lw / vv.width : 1, x = vv.offsetLeft || 0, y = vv.offsetTop || 0;
-      if (Math.abs(s - 1) < 0.001 && Math.abs(x) < 0.5 && Math.abs(y) < 0.5) { pin(fs, {transform: 'none'}); return; }
+      // 沒有真的放大（誤差 1% 以內、位移 1px 以內）時不補償，影片保持原本的固定位置
+      if (Math.abs(s - 1) < 0.01 && Math.abs(x) < 1 && Math.abs(y) < 1) { pin(fs, {transform: 'none'}); return; }
+      // 影片不在左上角（豎屏放在右屏最下面）時，位置也要換算回螢幕上原本的地方
+      x += Lpx / s - Lpx; y += T / s - T;
       pin(fs, {transform: 'translate(' + x + 'px,' + y + 'px) scale(' + (1 / s) + ')', 'transform-origin': '0 0'});
     }
     if (vv) { vv.addEventListener('resize', counterZoom); vv.addEventListener('scroll', counterZoom); }
@@ -1299,13 +1891,24 @@ class Browser {
         if (t === 'VIDEO' || t === 'CANVAS' || t === 'IFRAME' || t === 'IMG') continue;
         if (e.hasAttribute('data-duo-fs-fit')) { pin(e, {height: h + 'px', 'max-height': h + 'px', 'min-height': '0'}); continue; }
         var b = e.getBoundingClientRect();
-        if (b.height > h + 2 && Math.abs(b.top) <= 2) {
+        if (b.height > h + 2 && Math.abs(b.top - T) <= 2) {
           e.setAttribute('data-duo-fs-fit', '');
           pin(e, {height: h + 'px', 'max-height': h + 'px', 'min-height': '0'});
           n++;
         }
       }
-      if (fs) pin(fs, {position: 'fixed', top: '0', height: h + 'px'}); // 網頁改了 style 屬性時補回來
+      if (fs) pin(fs, {position: 'fixed', top: T + 'px', height: h + 'px'}); // 網頁改了 style 屬性時補回來
+      // 豎屏：影片只有右屏寬、比原本的播放器矮，原本播放器那一塊（包住播放器、一樣高的幾層）縮成影片的高度，
+      // 下面的網頁才會緊接在影片下面，不會空一大塊黑的
+      if (pbox && fs.parentElement) {
+        var ah = fs.parentElement.getBoundingClientRect().height;
+        for (var w = fs.parentElement; w && w !== document.body && w !== document.documentElement; w = w.parentElement) {
+          if (Math.abs(w.getBoundingClientRect().height - ah) > 2 && w.getAttribute('data-duo-fs-box') === null) break;
+          w.setAttribute('data-duo-fs-box', '');
+          var bh = bot ? 0 : h; // 影片放最下面：原本播放器那一塊整個收掉
+          pin(w, {height: bh + 'px', 'min-height': '0', 'max-height': bh + 'px', 'padding-top': '0'});
+        }
+      }
       for (var a = fs.parentElement; a && a !== document.body && a !== document.documentElement; a = a.parentElement) a.setAttribute('data-duo-fs-anc', '');
       if (n) window.dispatchEvent(new Event('resize'));
     }
@@ -1316,20 +1919,21 @@ class Browser {
         ph = document.createElement('div'); ph.id = 'duo-fs-ph';
         el.parentNode.insertBefore(ph, el);
       }
-      fs = el;
+      fs = el; enteredAt = Date.now();
       el.setAttribute('data-duo-fs', '');
       st = document.createElement('style'); st.id = 'duo-fs';
       (document.head || document.documentElement).appendChild(st);
       css();
       var b = el.getBoundingClientRect();
-      if (Math.abs(b.top) > 2 || Math.abs(b.height - fsH()) > 4) { cleanup(); return false; } // 上層有 transform 等，固定不了
+      if (Math.abs(b.top - T) > 2 || Math.abs(b.height - fsH()) > 4) { cleanup(); return false; } // 上層有 transform 等，固定不了
       counterZoom(); // 網頁已經被放大時進入全螢幕：影片一樣維持上屏原本的大小
       ELP.forEach(function(p){ Object.defineProperty(document, p, {get: function(){ return fs; }, configurable: true}); });
       BP.forEach(function(p){ Object.defineProperty(document, p, {get: function(){ return true; }, configurable: true}); });
       // 網頁按自己的「離開全螢幕」會呼叫 document.exitFullscreen()：假全螢幕期間暫時接過來。
       // 只在使用者剛按了播放器裡的東西（或按鍵）時才離開：B 站播放器在網頁捲動時也會自己呼叫，
       // 真的全螢幕不會捲動所以沒事，假全螢幕時下屏一滑網頁就被退出
-      EXITS.forEach(function(p){ try { Object.defineProperty(document, p, {value: function(){ if (Date.now() - lastAct < 1000) exit(); return Promise.resolve(); }, configurable: true, writable: true}); } catch (x) {} });
+      // 剛進入（同一下點擊，網頁自己又切換了一次）時不算
+      EXITS.forEach(function(p){ try { Object.defineProperty(document, p, {value: function(){ if (Date.now() - lastAct < 1000 && Date.now() - enteredAt > 700) exit(); return Promise.resolve(); }, configurable: true, writable: true}); } catch (x) {} });
       window.addEventListener('resize', css);
       try { DuoBridge.fsState(true); } catch (x) {}
       fire(el);
@@ -1339,12 +1943,14 @@ class Browser {
     }
     function cleanup(){
       unpinAll();
-      document.querySelectorAll('[data-duo-fs-fit],[data-duo-fs-anc]').forEach(function(e){
-        e.removeAttribute('data-duo-fs-fit'); e.removeAttribute('data-duo-fs-anc');
+      document.querySelectorAll('[data-duo-fs-fit],[data-duo-fs-anc],[data-duo-fs-box]').forEach(function(e){
+        e.removeAttribute('data-duo-fs-fit'); e.removeAttribute('data-duo-fs-anc'); e.removeAttribute('data-duo-fs-box');
       });
       if (fs) fs.removeAttribute('data-duo-fs');
       if (st) st.remove(); if (ph) ph.remove();
       var bl = document.getElementById('duo-blive'); if (bl) bl.remove();
+      var sp = document.getElementById('duo-fs-sp'); if (sp) sp.remove();
+      T = 0; Lpx = 0; bot = false;
       st = null; ph = null; fs = null; asked = null;
     }
     function exit(){
@@ -1387,8 +1993,9 @@ class Browser {
       if (!el) return;
       armed = false;
       if (fs) {
-        // 假全螢幕時網頁又要求全螢幕（例如電腦版 YouTube 再按一次全螢幕鍵）：當成離開
-        pendingExit = true;
+        // 假全螢幕時網頁又要求全螢幕（例如電腦版 YouTube 再按一次全螢幕鍵）：當成離開。
+        // 剛進入假全螢幕（同一下點擊，網頁自己也要求了一次）時不算：只離開真的全螢幕，維持假全螢幕
+        pendingExit = Date.now() - enteredAt > 1500;
         tell(true);
         return;
       }
@@ -1423,6 +2030,17 @@ class Browser {
     // 處理過之後緊接著的 click 吞掉，避免網頁自己又切換一次
     var lastFsTap = 0;
     function swallow(e){ e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); }
+    // 手指點的時候順序是 pointerup → touchend → click：video.js 播放器（例如動畫瘋）在 touchend 就切換全螢幕，
+    // 這裡在 pointerup 已經處理過了，同一下的 touchend 不能再交給它（不然剛進去又被切回來）。
+    // 只擋 video.js：其他播放器（例如 YouTube）沒收到 touchend 會以為手指還按著，跳出長按選單
+    document.addEventListener('touchend', function(e){
+      if (Date.now() - lastFsTap < 700 && e.target && e.target.closest && e.target.closest('.video-js')) {
+        swallow(e);
+        // 按鈕在 touchstart 開始每 0.25 秒回報「使用者在操作」，收到 touchend／touchcancel 才停：
+        // 補一個 touchcancel（不會切換全螢幕），不然控制列永遠不收起
+        try { e.target.dispatchEvent(new TouchEvent('touchcancel', {bubbles: true, cancelable: false})); } catch (x) {}
+      }
+    }, true);
     // 放開的位置要和按下的是同一個元素（拖過按鈕再放開不算）
     var downEl = null;
     document.addEventListener('pointerdown', function(e){ downEl = e.target; }, true);
