@@ -26,6 +26,7 @@ import androidx.webkit.UserAgentMetadata
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
 
@@ -59,6 +60,8 @@ class Tab(val web: WebView, val incognito: Boolean = false) {
     var layoutOverride: String? = null
     /** 換了顯示模式後，自動版面還沒跟上（切到這個分頁時才重新載入）。 */
     var layoutStale = false
+    /** 網頁用 window.open 開出來的分頁：第一頁開始載入時要確認 User-Agent 有套用（見 checkPopupUa）。 */
+    var checkUa = false
     /** 目前用 WebView 原本的身分（不偽裝 Chrome），給有 Cloudflare 驗證的網站用（見 Prefs.siteCompat）。 */
     @Volatile var compat: Boolean = false
     /** 網頁正在「假全螢幕」（雙屏時全螢幕元素只放上屏，見 INJECT_JS）。 */
@@ -559,7 +562,9 @@ class Browser {
                         return true
                     }
                 }
-                return handleUrl(view, request.url)
+                // 開其他 App 要使用者手勢：點連結本身，或點了之後網站轉址過去（例如分享連結轉到 App）
+                val gesture = request.hasGesture() || (request.isRedirect && Session.engine.userInputWithin(3000))
+                return handleUrl(view, request.url, gesture)
             }
 
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): android.webkit.WebResourceResponse? =
@@ -578,6 +583,7 @@ class Browser {
                 t.lazyLoaded.clear()
                 t.pseudoFs = false
                 t.inputFrame = null
+                if (t.checkUa) { t.checkUa = false; if (url != null) checkPopupUa(t, url) }
                 if (isCurrent(t)) {
                     Session.ui?.onUrl(url)
                     Session.ui?.onWebBlur() // 換頁了：收起幫網頁打字的輸入框
@@ -637,11 +643,24 @@ class Browser {
             override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message): Boolean {
                 // 擋掉非使用者觸發的彈出視窗（剛執行腳本指令時例外）
                 if (!isUserGesture && SystemClock.uptimeMillis() > UserScripts.popupAllowedUntil) return false
+                // 點的是一般連結（target=_blank）：先接住網址，再用平常的方式開新分頁。
+                // 直接把網頁的新視窗交給新分頁時，有的裝置第一次載入不會帶我們設定的電腦版 User-Agent
+                // （B 站點影片會被轉到手機版 m.bilibili.com）。一般連結不需要和原網頁保持連線，這樣開沒有差別。
+                // 無痕分頁不這樣做（接網址用的暫時 WebView 是一般設定檔）
+                // 只限：使用者點的、點到的是文字連結、連結本身是 http(s) 網址（href="#"、javascript: 這種
+                // 用程式開登入視窗的按鈕要保留和原網頁的連線，照原本方式開）。圖片連結看不到連結網址，照原本方式開，
+                // 靠 checkPopupUa 修正
+                val hit = view.hitTestResult
+                if (!t.incognito && isUserGesture && hit.type == WebView.HitTestResult.SRC_ANCHOR_TYPE && safeLink(hit.extra) != null) {
+                    catchPopupUrl(t, view, resultMsg)
+                    return true
+                }
                 // 雙分頁：新分頁開在連結所在的那一邊螢幕
                 pairSideOf(t)?.let { focusPairSide(it) }
                 // 無痕分頁開出來的新分頁也是無痕（同一個設定檔，Cookie/登入不外洩到一般分頁）
                 val nt = newTab(null, switch = true, incognito = t.incognito)
                 nt.opener = t
+                nt.checkUa = true
                 (resultMsg.obj as WebView.WebViewTransport).webView = nt.web
                 resultMsg.sendToTarget()
                 return true
@@ -913,12 +932,100 @@ class Browser {
 
     // ---------------- 導覽 ----------------
 
-    private fun handleUrl(view: WebView, uri: Uri): Boolean {
+    /**
+     * 網頁的連結要開新視窗：交給一個暫時的 WebView 接住網址就丟掉，再用 newTab（和輸入網址一樣的流程，
+     * 會依網站選好電腦版／手機版的 User-Agent）開在新分頁。
+     */
+    private fun catchPopupUrl(t: Tab, view: WebView, resultMsg: Message) {
+        val catcher = WebView(view.context)
+        val pageUrl = view.url
+        var done = false
+        fun take(u: String?) {
+            // 一開始的空白頁不算（等真正的網址）
+            if (done || u == null || u.startsWith("about:")) return
+            done = true
+            catcher.stopLoading()
+            Session.main.post { catcher.destroy() }
+            if (!tabs.contains(t)) return
+            val link = safeLink(u)
+            if (link == null) {
+                // 不是網頁（例如 bilibili://）：照一般連結處理（使用者點的，可以開 App）
+                handleUrl(view, Uri.parse(u), gesture = true)
+                return
+            }
+            pairSideOf(t)?.let { focusPairSide(it) }
+            val nt = newTab(null, switch = true)
+            nt.opener = t
+            prepareFor(nt, link)
+            nt.url = link
+            // 和一般瀏覽器一樣帶來源網址（跨網站只帶網站，https 到 http 不帶）
+            val ref = referrerFor(pageUrl, link)
+            if (ref != null) nt.web.loadUrl(link, mapOf("Referer" to ref)) else nt.web.loadUrl(link)
+        }
+        catcher.settings.javaScriptEnabled = false
+        catcher.webViewClient = object : WebViewClient() {
+            // 主要在這裡接：還沒連網、也是轉址前的網址（背景執行緒，回主執行緒處理）
+            override fun shouldInterceptRequest(v: WebView, request: WebResourceRequest): android.webkit.WebResourceResponse? {
+                if (!request.isForMainFrame) return null
+                val u = request.url.toString()
+                Session.main.post { take(u) }
+                return android.webkit.WebResourceResponse("text/plain", "utf-8", java.io.ByteArrayInputStream(ByteArray(0)))
+            }
+            override fun shouldOverrideUrlLoading(v: WebView, request: WebResourceRequest): Boolean {
+                take(request.url.toString()); return true
+            }
+            override fun onPageStarted(v: WebView, url: String?, favicon: Bitmap?) { take(url) }
+        }
+        (resultMsg.obj as WebView.WebViewTransport).webView = catcher
+        resultMsg.sendToTarget()
+        // 網頁開了新視窗卻沒有載入任何網址（about:blank）：過一下就收掉
+        Session.main.postDelayed({ if (!done) { done = true; catcher.destroy() } }, 10_000)
+    }
+
+    /**
+     * 網頁用 window.open 開出來的分頁，第一頁開始載入時：確認網頁看到的 User-Agent 和這個網站該用的一樣。
+     * 不一樣（新視窗第一次載入沒套到設定）就重新套用並重新載入一次（只檢查第一頁，不會一直重載）。
+     */
+    private fun checkPopupUa(t: Tab, url: String) {
+        if (t.compat || !url.startsWith("http")) return
+        val d = desktopFor(t, url)
+        val want = if (d) desktopUa else mobileUa
+        t.web.evaluateJavascript("navigator.userAgent") { r ->
+            if (r == null || r == "null") return@evaluateJavascript
+            val got = runCatching { JSONArray("[$r]").getString(0) }.getOrNull() ?: return@evaluateJavascript
+            if (got == want || !tabs.contains(t) || t.web.url != url) return@evaluateJavascript
+            // 只處理「該用電腦版卻是手機版」或相反（電腦版／手機版沒錯、只是字串細節不同就不重載，
+            // 登入、付款這類用表單開的視窗重新載入會壞掉）
+            if (got.contains("Android") != want.contains("Android")) {
+                t.web.stopLoading()
+                t.desktop = d
+                applyUa(t.web, d, t.compat)
+                t.web.settings.textZoom = textZoomFor(t)
+                t.url = url
+                t.web.loadUrl(url)
+            }
+        }
+    }
+
+    /** 新分頁要帶的來源網址：同網站帶完整網址，跨網站只帶網站（origin），https 到 http 不帶。 */
+    private fun referrerFor(from: String?, to: String): String? {
+        val f = from?.let { Uri.parse(it) } ?: return null
+        val t = Uri.parse(to)
+        val fs = f.scheme?.lowercase()
+        if (fs != "http" && fs != "https") return null
+        if (fs == "https" && t.scheme?.lowercase() == "http") return null
+        return if (f.host.equals(t.host, true) && fs == t.scheme?.lowercase()) from.substringBefore('#')
+        else "$fs://${f.host}${if (f.port != -1) ":" + f.port else ""}/"
+    }
+
+    private fun handleUrl(view: WebView, uri: Uri, gesture: Boolean): Boolean {
         when (uri.scheme?.lowercase()) {
             "http", "https", "about", "data", "javascript", "blob", "file" -> return false
             "intent" -> {
                 try {
                     val i = Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME)
+                    // 網頁自己（沒有使用者點）要開 App：不開（也不載入備用網頁，避免廣告框架藉此把整頁導走）
+                    if (!gesture) return true
                     // 網頁傳來的 intent 只允許開「可瀏覽」的 App，不允許指定元件
                     i.addCategory(Intent.CATEGORY_BROWSABLE)
                     i.component = null
@@ -934,7 +1041,9 @@ class Browser {
                 return true
             }
             else -> {
-                openExternal(uri); return true
+                // 網頁自己（沒有使用者點）要開 App（例如 B 站手機版一打開就叫 bilibili://）：擋掉
+                if (gesture) openExternal(uri)
+                return true
             }
         }
     }
