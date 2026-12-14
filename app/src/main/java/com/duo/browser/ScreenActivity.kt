@@ -31,6 +31,8 @@ class ScreenActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 下屏接手時開的畫面：不要顯示系統的啟動畫面（App 圖示），看起來會像整個 App 重開
+        if (android.os.Build.VERSION.SDK_INT >= 31) splashScreen.setOnExitAnimationListener { it.remove() }
         Session.init(this)
         Session.ensureDetected()
         displayKey = displayCompat().displayId

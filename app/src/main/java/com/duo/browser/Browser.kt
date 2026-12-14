@@ -62,6 +62,8 @@ class Tab(val web: WebView, val incognito: Boolean = false) {
     var layoutStale = false
     /** 網頁用 window.open 開出來的分頁：第一頁開始載入時要確認 User-Agent 有套用（見 checkPopupUa）。 */
     var checkUa = false
+    /** 使用者剛按下的連結網址和時間（網頁回報，見 Bridge.linkDown；網址 null = 沒按在連結上）。 */
+    @Volatile var lastLink: Pair<String?, Long>? = null
     /** 目前用 WebView 原本的身分（不偽裝 Chrome），給有 Cloudflare 驗證的網站用（見 Prefs.siteCompat）。 */
     @Volatile var compat: Boolean = false
     /** 網頁正在「假全螢幕」（雙屏時全螢幕元素只放上屏，見 INJECT_JS）。 */
@@ -647,11 +649,11 @@ class Browser {
                 // 直接把網頁的新視窗交給新分頁時，有的裝置第一次載入不會帶我們設定的電腦版 User-Agent
                 // （B 站點影片會被轉到手機版 m.bilibili.com）。一般連結不需要和原網頁保持連線，這樣開沒有差別。
                 // 無痕分頁不這樣做（接網址用的暫時 WebView 是一般設定檔）
-                // 只限：使用者點的、點到的是文字連結、連結本身是 http(s) 網址（href="#"、javascript: 這種
-                // 用程式開登入視窗的按鈕要保留和原網頁的連線，照原本方式開）。圖片連結看不到連結網址，照原本方式開，
-                // 靠 checkPopupUa 修正
-                val hit = view.hitTestResult
-                if (!t.incognito && isUserGesture && hit.type == WebView.HitTestResult.SRC_ANCHOR_TYPE && safeLink(hit.extra) != null) {
+                // 只限：使用者點的、點到的連結本身是 http(s) 網址（href="#"、javascript: 這種
+                // 用程式開登入視窗的按鈕要保留和原網頁的連線，照原本方式開；其他沒判斷到的靠 checkPopupUa 修正）
+                // isDialog = window.open 帶了視窗大小等參數（登入、付款小視窗），一定要照原本方式開
+                val link = if (!t.incognito && isUserGesture && !isDialog) popupLink(t, view) else null
+                if (link != null) {
                     catchPopupUrl(t, view, resultMsg)
                     return true
                 }
@@ -931,6 +933,23 @@ class Browser {
     }
 
     // ---------------- 導覽 ----------------
+
+    /**
+     * 網頁要開新視窗時，使用者剛點的一般連結（http/https）；不是點連結就是 null。
+     * 文字連結看 WebView 的點擊目標；圖片連結（例如影片縮圖）WebView 只知道點到圖片，改看網頁回報的、1 秒內按下的連結
+     * （用過就清掉；只接受和目前網頁同一個網站的連結，第三方廣告框架亂回報也影響不到別的網站）。
+     */
+    private fun popupLink(t: Tab, view: WebView): String? {
+        val hit = view.hitTestResult
+        val recent = t.lastLink?.takeIf { SystemClock.uptimeMillis() - it.second < 1000 }?.first
+        t.lastLink = null
+        val link = (if (hit.type == WebView.HitTestResult.SRC_ANCHOR_TYPE) safeLink(hit.extra) else null)
+            ?: safeLink(recent)?.takeIf { siteOf(it) != null && siteOf(it) == siteOf(view.url) }
+            ?: return null
+        // href="#" 這種指向同一頁的連結：其實是用程式開視窗的按鈕（登入等），照原本方式開
+        if (link.substringBefore('#') == view.url?.substringBefore('#')) return null
+        return link
+    }
 
     /**
      * 網頁的連結要開新視窗：交給一個暫時的 WebView 接住網址就丟掉，再用 newTab（和輸入網址一樣的流程，
@@ -1247,6 +1266,12 @@ class Browser {
     fun blurEdit() = toInput("blur", js = "window.__duoEl&&window.__duoEl.blur&&window.__duoEl.blur()")
 
     inner class Bridge(private val t: Tab) {
+        /** 使用者剛按下的連結網址（沒按在連結上 = 空字串），見 INJECT_JS 的 duoRec。 */
+        @JavascriptInterface
+        fun linkDown(href: String?) {
+            t.lastLink = (href?.takeIf { it.isNotEmpty() }) to SystemClock.uptimeMillis()
+        }
+
         @JavascriptInterface
         fun onEditFocus(value: String?, type: String?, hint: String?, multiline: Boolean, selStart: Int, selEnd: Int) {
             Session.main.post {
@@ -1387,6 +1412,24 @@ class Browser {
 
   // 一般的 Chrome 都有 window.chrome；WebView 沒有，部分網站（例如 Google 登入）會拿來判斷
   // 相容模式（Cloudflare 驗證的網站）不偽裝
+  // 記下使用者剛按下的連結（沒按在連結上就清掉）：網頁要開新視窗時，App 用來判斷是不是點了一般連結
+  // （點縮圖時 WebView 只知道點到圖片，不知道連結網址），見 Browser.popupLink
+  try {
+    var duoRec = function(e){
+      var a = null, p = e.composedPath ? e.composedPath() : [e.target];
+      for (var i = 0; i < p.length; i++) {
+        if (p[i] && p[i].tagName === 'A' && p[i].hasAttribute('href')) { a = p[i]; break; }
+      }
+      var h = a && typeof a.href === 'string' ? a.href : '';
+      // href="#…" 或指向同一頁：是用程式開視窗的按鈕（登入等），不算一般連結（在各自的框架裡比）
+      var raw = a ? (a.getAttribute('href') || '') : '';
+      if (raw.charAt(0) === '#' || h.split('#')[0] === location.href.split('#')[0]) h = '';
+      try { DuoBridge.linkDown(h); } catch (x) {}
+    };
+    addEventListener('pointerdown', duoRec, true);
+    addEventListener('click', duoRec, true);
+  } catch (x) {}
+
   var compat = false; try { compat = DuoBridge.compat(); } catch (x) {}
   try {
     if (!window.chrome && !compat) {

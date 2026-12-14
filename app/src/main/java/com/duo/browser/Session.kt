@@ -109,7 +109,8 @@ object Session {
         val r = object : android.content.BroadcastReceiver() {
             override fun onReceive(c: Context, i: Intent) {
                 if (i.getStringExtra("reason") != "homekey") return
-                if (!inputFromPresentation || bottomPres == null) return
+                if (!inputFromPresentation) { thorHandoffNow(); return }
+                if (bottomPres == null) return
                 if (screens[topDisplay]?.let { topDisplay in visible && !it.isFinishing } != true) return
                 bottomHidden = true
                 inputFromPresentation = false
@@ -434,14 +435,51 @@ object Session {
         try { p.dismiss() } catch (_: Exception) {}
     }
 
+    /** 上屏按了 Home、正在把下屏交給獨立 Activity 的時間（這段時間上屏還看得到，不要把剛開的下屏 Activity 收掉）。 */
+    private var thorHandoffAt = 0L
+
+    /** Thor：上屏回到桌面後下屏一直接不上，已經先收起下屏（上屏再出現時清掉，下屏自動恢復）。 */
+    private var thorGaveUp = false
+
+    /**
+     * Thor：上屏按 Home 的當下（App 還在前景）就在下屏開獨立的畫面。
+     * 等上屏真的回到桌面才開的話，App 已經算在背景，系統有時會擋掉「從背景開畫面」（不會報錯），
+     * 下屏就接不上（第一次按 Home 常常接不上、再試一次又可以）。
+     */
+    private fun thorHandoffNow() {
+        if (!isThor || bottomHidden || bottomPres == null || screens[bottomDisplay] != null) return
+        if (!thorBottomAvailable(thorMode())) return
+        val top = screens[topDisplay]?.takeIf { topDisplay in visible && !it.isFinishing } ?: return
+        val now = SystemClock.uptimeMillis()
+        if (now - thorHandoffAt < 3000) return // 連按 Home：剛開的下屏畫面還沒註冊好，不要再開一個
+        thorHandoffAt = now
+        bottomStartRequestedAt = 0L
+        startBottomActivity(top)
+        // 這次如果被系統擋掉，上屏離開後 1 秒就再試（不要等滿 3 秒：那時下屏已經在看了，換畫面很明顯）
+        bottomStartRequestedAt = now - 2000
+    }
+
     /** 上屏回到桌面後，下屏要變成獨立的 Activity（單屏瀏覽器），不然系統會把 App 當成背景。 */
     private fun startBottomActivity(from: Context = app) {
         val now = SystemClock.uptimeMillis()
         if (now - bottomStartRequestedAt < 3000) return
+        // 已經開好（只是還沒顯示）就不要再開一個（MULTIPLE_TASK 會變成兩個畫面）
+        screens[bottomDisplay]?.takeIf { !it.isFinishing }?.let { a ->
+            bottomStartRequestedAt = now
+            try {
+                app.getSystemService(ActivityManager::class.java).appTasks
+                    .firstOrNull { it.taskInfo.taskId == a.taskId }?.moveToFront()
+            } catch (e: Exception) {
+                Log.w(TAG, "無法把下屏畫面帶到前面", e)
+            }
+            return
+        }
         bottomStartRequestedAt = now
         val i = Intent(from, ScreenActivity::class.java)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
         val o = ActivityOptions.makeBasic().setLaunchDisplayId(bottomDisplay)
+        // 接手時下屏原本就有畫面：不要閃一下啟動畫面（App 圖示）
+        if (android.os.Build.VERSION.SDK_INT >= 33) o.setSplashScreenStyle(android.window.SplashScreen.SPLASH_SCREEN_STYLE_SOLID_COLOR)
         try {
             from.startActivity(i, o.toBundle())
         } catch (e: Exception) {
@@ -489,6 +527,9 @@ object Session {
         }, 120)
     }
 
+    private fun isKeyguardLocked(): Boolean =
+        app.getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked ?: false
+
     private fun isInteractive(): Boolean =
         app.getSystemService(android.os.PowerManager::class.java)?.isInteractive ?: true
 
@@ -532,6 +573,7 @@ object Session {
         val visibleTop = screens[topDisplay]?.takeIf { topDisplay in visible && !it.isFinishing }
         val topAct = visibleTop?.takeUnless { mode == THOR_BOTTOM_ONLY && bottomAvailable }
         val botAct = screens[bottomDisplay]?.takeIf { bottomDisplay in visible && !it.isFinishing }
+        if (visibleTop != null) thorGaveUp = false // 回到 App 了：下屏照常恢復
         if (mode != THOR_BOTTOM_ONLY && restoreThorTop && botAct != null) {
             restoreThorTop = false
             openScreen(botAct, topDisplay)
@@ -555,8 +597,18 @@ object Session {
                     val p = ensureBottomPresentation()
                     if (p != null) {
                         bh = p.host
+                        // Thor 按 Home 時先開的下屏畫面：上屏還沒真的離開，先別收掉（見 thorHandoffNow）
+                        val handingOff = isThor && now - thorHandoffAt < 3000
                         screens[bottomDisplay]?.let { a ->
-                            if (!a.isFinishing) { a.finishedBySession = true; a.finishAndRemoveTask() }
+                            if (!a.isFinishing && !handingOff) {
+                                a.finishedBySession = true; a.finishAndRemoveTask()
+                                // 按了 Home 卻沒真的離開：下屏畫面搶走的焦點還給上屏（不然上屏叫不出鍵盤、手把沒反應）
+                                if (isThor && thorHandoffAt != 0L) { thorHandoffAt = 0L; main.post { focusTopScreen() } }
+                            }
+                        }
+                        if (handingOff) {
+                            main.removeCallbacks(layoutRunnable)
+                            main.postDelayed(layoutRunnable, 3100 - (now - thorHandoffAt))
                         }
                     }
                 }
@@ -566,11 +618,17 @@ object Session {
                         startBottomActivity(topAct)
                     }
                 }
-            } else if (isInteractive() && (bottomPres != null || (mode == THOR_BOTTOM_ONLY && visibleTop != null))) {
+            } else if (isInteractive() && !thorGaveUp && (bottomPres != null || (mode == THOR_BOTTOM_ONLY && visibleTop != null))) {
                 // 上屏不見了（回到桌面）：把下屏交給獨立的 Activity，接手後再關 Presentation
                 if (botAct != null) {
                     bh = botAct.host
                     dismissBottomPresentation()
+                } else if (isThor && visibleTop == null && topGoneSince != 0L && now - topGoneSince > 7000 && !isKeyguardLocked()) {
+                    // Thor：上屏回到桌面後一直接不上（系統擋掉）就別一直重試、讓 Presentation 蓋著下屏，
+                    // 先收起下屏；回到 App（上屏再出現）時就恢復雙屏
+                    dismissBottomPresentation()
+                    thorGaveUp = true
+                    topGoneSince = 0L
                 } else {
                     bh = (bottomPres ?: ensureBottomPresentation())?.host
                     if (topGoneSince == 0L) topGoneSince = now
@@ -579,6 +637,7 @@ object Session {
                 }
             } else {
                 bh = botAct?.host
+                topGoneSince = 0L // 螢幕關著、鎖屏時不算「一直接不上」的時間
             }
         }
 

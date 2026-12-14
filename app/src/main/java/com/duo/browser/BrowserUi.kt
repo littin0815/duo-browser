@@ -331,6 +331,7 @@ class BrowserUi(
         editorHost.overlay.addView(editPanel, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT, if (editorOnTop) Gravity.TOP else Gravity.BOTTOM))
         refreshSideTabs() // 頁籤建好後補上分頁數
+        if (!portrait && menuBtnHidden()) menuBtn.visibility = View.GONE
         if (portrait) {
             menuBtn.visibility = View.GONE
             setBarFrac(1f)
@@ -1412,8 +1413,12 @@ class BrowserUi(
         Motion.rise(panel, 28f)
     }
 
+    /** 設定裡關掉了選單按鈕。沒有其他方式打開選單時（沒有按鍵設成「選單」、也沒開側邊工具列）照樣顯示，免得打不開選單。 */
+    private fun menuBtnHidden(): Boolean =
+        Session.prefs.hideMenuBtn && (Session.gamepad.keysFor(PadAction.MENU).isNotEmpty() || Session.prefs.sideBar)
+
     private fun showMenuBtn() {
-        if (portrait || menuBtn.visibility == View.VISIBLE) return
+        if (portrait || menuBtnHidden() || menuBtn.visibility == View.VISIBLE) return
         menuBtn.visibility = View.VISIBLE
         menuBtn.scaleX = 0.6f; menuBtn.scaleY = 0.6f; menuBtn.alpha = 0f
         menuBtn.animate().scaleX(1f).scaleY(1f).alpha(0.85f).setDuration(T.DUR + 80).setInterpolator(T.SPRING).start()
@@ -2916,6 +2921,26 @@ class BrowserUi(
             L.t("放在上屏左邊，網頁左緣在下屏不會被裁掉", "放在上屏左边，网页左缘在下屏不会被裁掉", "Keeps the page's left edge visible on the bottom screen"), p.sideBar) {
             p.sideBar = !p.sideBar
             Session.main.post { Session.applySideBar { it.reopenSideBarSettings() } }
+        }
+        run {
+            val keys = Session.gamepad.keysFor(PadAction.MENU)
+            val canHide = keys.isNotEmpty() || p.sideBar
+            toggleRow(dual, "menu", L.t("下屏選單按鈕", "下屏菜单按钮", "Bottom-screen menu button"),
+                when {
+                    !canHide -> L.t("要先把一個按鍵設成「選單」或開側邊工具列，才能關掉", "要先把一个按键设成「菜单」或开侧边工具栏，才能关掉",
+                        "Map a button to Menu or turn on the side toolbar first")
+                    keys.isNotEmpty() -> L.t("關掉就不會擋到網頁，改按 $keys 打開選單", "关掉就不会挡到网页，改按 $keys 打开菜单",
+                        "Turn off so it won't cover the page; press $keys for the menu")
+                    else -> L.t("關掉就不會擋到網頁，改用側邊工具列打開選單", "关掉就不会挡到网页，改用侧边工具栏打开菜单",
+                        "Turn off so it won't cover the page; use the side toolbar for the menu")
+                }, !p.hideMenuBtn) {
+                scrollToSide = true // 重畫設定頁後回到這附近
+                if (!canHide && !p.hideMenuBtn) { showSettings(); return@toggleRow }
+                p.hideMenuBtn = !p.hideMenuBtn
+                flash(if (p.hideMenuBtn) L.t("選單按鈕已隱藏", "菜单按钮已隐藏", "Menu button hidden")
+                else L.t("選單按鈕已顯示", "菜单按钮已显示", "Menu button shown"))
+                showSettings()
+            }
         }
         if (!Session.splitMode) {
             // 豎屏模式開關只改設定、不立刻轉向：底下「切換方式」那一列滑出／收起（介面不重建）。

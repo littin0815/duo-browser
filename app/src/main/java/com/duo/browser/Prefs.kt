@@ -60,6 +60,11 @@ class Prefs(ctx: Context) {
         get() = sp.getBoolean("sideBar", false)
         set(v) = sp.edit().putBoolean("sideBar", v).apply()
 
+    /** 隱藏下屏右下角的選單按鈕（避免擋到網頁），改用手把或側邊工具列打開選單。 */
+    var hideMenuBtn: Boolean
+        get() = sp.getBoolean("hideMenuBtn", false)
+        set(v) = sp.edit().putBoolean("hideMenuBtn", v).apply()
+
     /**
      * 設定裡的「豎屏模式」開關：開著才能用豎屏（自動轉向或長按 Select 手動切換）；關著一律橫屏。
      * 舊版沒有這個開關：第一次讀時，目前是豎屏（或開著自動轉向）就當作開著，並存起來
