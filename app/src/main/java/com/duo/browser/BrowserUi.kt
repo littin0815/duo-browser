@@ -2868,9 +2868,31 @@ class BrowserUi(
         layoutPickRefresh = { fillLayoutPick() }
         // 標題要短：右邊三個選項佔掉大部分寬度（自動 = B 站、動畫瘋用電腦版，其他網站雙分頁時用手機版）
         row(gen, "desktop", L.t("網頁版面", "网页版面", "Layout"), null, trailing = layoutPick)
-        valueRow(gen, "width", L.t("電腦版版面寬度", "电脑版页面宽度", "Desktop layout width"), null, { "${p.desktopWidth}px" },
-            { Session.browser?.setDesktopWidth((p.desktopWidth - 128).coerceAtLeast(768)) },
-            { Session.browser?.setDesktopWidth((p.desktopWidth + 128).coerceAtMost(1920)) })
+        // − ＋ 每次 128px；點這一列可以直接輸入數字（範圍 DESKTOP_MIN～DESKTOP_MAX）
+        valueRow(gen, "width", L.t("電腦版版面寬度", "电脑版页面宽度", "Desktop layout width"),
+            L.t("點這裡可輸入數值", "点这里可输入数值", "Tap to enter a value"), { "${p.desktopWidth}px" },
+            { Session.browser?.setDesktopWidth((p.desktopWidth - 128).coerceIn(DESKTOP_MIN, DESKTOP_MAX)) },
+            { Session.browser?.setDesktopWidth((p.desktopWidth + 128).coerceIn(DESKTOP_MIN, DESKTOP_MAX)) },
+            onClick = {
+                showPrompt(L.t("電腦版版面寬度（$DESKTOP_MIN～$DESKTOP_MAX）", "电脑版页面宽度（$DESKTOP_MIN～$DESKTOP_MAX）",
+                    "Desktop layout width ($DESKTOP_MIN–$DESKTOP_MAX)"), p.desktopWidth.toString(), InputType.TYPE_CLASS_NUMBER) { text ->
+                    val n = text.trim().toIntOrNull()
+                    if (n == null) {
+                        flash(L.t("請輸入數字", "请输入数字", "Enter a number"))
+                    } else {
+                        val w = n.coerceIn(DESKTOP_MIN, DESKTOP_MAX)
+                        Session.browser?.setDesktopWidth(w)
+                        flash(if (w != n) L.t("已設為 ${w}px（範圍 $DESKTOP_MIN～$DESKTOP_MAX）", "已设为 ${w}px（范围 $DESKTOP_MIN～$DESKTOP_MAX）",
+                            "Set to ${w}px (range $DESKTOP_MIN–$DESKTOP_MAX)") else L.t("已設為 ${w}px", "已设为 ${w}px", "Set to ${w}px"))
+                    }
+                    if (panel.visibility == View.VISIBLE && listMode == ListMode.SETTINGS) {
+                        // 重畫設定頁會捲回最上面：捲回原本的位置
+                        val y = listScroll.scrollY
+                        showSettings()
+                        listScroll.post { listScroll.scrollTo(0, y) }
+                    }
+                }
+            })
         valueRow(gen, "text", L.t("文字大小", "文字大小", "Text size"), null, { "${p.textZoom}%" },
             { Session.browser?.zoomText(-10) }, { Session.browser?.zoomText(10) })
         // 分頁、書籤頁的排列方式：方塊或條列
@@ -3873,7 +3895,7 @@ class BrowserUi(
 
     /** 數值列：− 數值 ＋。 */
     private fun valueRow(c: LinearLayout, icon: String, title: String, caption: String?, value: () -> String,
-                         minus: () -> Unit, plus: () -> Unit, extra: View? = null) {
+                         minus: () -> Unit, plus: () -> Unit, extra: View? = null, onClick: (() -> Unit)? = null) {
         val right = hRow()
         val v = TextView(ctx).apply {
             text = value(); textSize = 15f; setTextColor(T.TEXT); gravity = Gravity.CENTER; minWidth = dp(76)
@@ -3888,10 +3910,13 @@ class BrowserUi(
         right.addView(iconBtn("minus", "−", sizeDp = 42, iconDp = 18) { minus(); bump(1) })
         right.addView(v)
         right.addView(iconBtn("plus", "＋", sizeDp = 42, iconDp = 18) { plus(); bump(-1) })
-        row(c, icon, title, caption, trailing = right)
+        row(c, icon, title, caption, trailing = right, onClick = onClick)
     }
 
     companion object {
+        /** 電腦版版面寬度的範圍（px）。 */
+        const val DESKTOP_MIN = 640
+        const val DESKTOP_MAX = 2560
         /** 無痕模式的選單底色（Chrome 無痕的中性深灰） */
     }
 }
