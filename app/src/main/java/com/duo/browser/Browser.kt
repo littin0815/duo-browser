@@ -56,8 +56,9 @@ class Tab(val web: WebView, val incognito: Boolean = false) {
     @Volatile var pageUrl: String? = null
     /** 這個分頁目前用電腦版（true）還是手機版（false）的 User-Agent。 */
     @Volatile var desktop: Boolean = Session.prefs.desktop
-    /** 無痕分頁選的版面（不記在網站上）；null = 自動。 */
+    /** 無痕分頁選的版面（不記在網站上），橫屏、豎屏各一份；null = 自動。 */
     var layoutOverride: String? = null
+    var layoutOverridePortrait: String? = null
     /** 換了顯示模式後，自動版面還沒跟上（切到這個分頁時才重新載入）。 */
     var layoutStale = false
     /** 網頁用 window.open 開出來的分頁：第一頁開始載入時要確認 User-Agent 有套用（見 checkPopupUa）。 */
@@ -108,6 +109,8 @@ class Browser {
             for (i in 0 until count) {
                 val inc = saved?.getBoolean("inc$i") == true && Incognito.supported
                 val t = newTab(null, switch = false, atEnd = true, incognito = inc)
+                t.layoutOverride = saved?.getString("lay$i")
+                t.layoutOverridePortrait = saved?.getString("layP$i")
                 val state = saved?.getBundle("tab$i")?.takeIf { !it.isEmpty }
                 // 只馬上還原正在看的分頁；其他分頁（雙分頁的另一邊在顯示時）才還原
                 val restored = if (state != null && i != cur) {
@@ -115,7 +118,11 @@ class Browser {
                     t.url = saved.getString("url$i").orEmpty()
                     t.title = saved.getString("title$i").orEmpty()
                     true
-                } else state?.let { t.web.restoreState(it) } != null
+                } else state?.let { st ->
+                    // 剛轉了方向時這個網站可能要換版面：還原前先套用
+                    saved.getString("url$i")?.takeIf { it.isNotBlank() }?.let { prepareFor(t, it) }
+                    t.web.restoreState(st)
+                } != null
                 // 還沒載入過的分頁（只記了網址）沒有網頁狀態：用網址補回來，切過去時才載入
                 if (!restored) saved?.getString("url$i")?.takeIf { it.isNotBlank() }?.let { u ->
                     t.url = u; t.pendingLoad = true
@@ -155,6 +162,8 @@ class Browser {
             out.putString("url$i", t.url)
             out.putString("title$i", t.title)
             out.putBoolean("inc$i", t.incognito) // 只在 App 執行中重建畫面時用（不會寫到磁碟）
+            out.putString("lay$i", t.layoutOverride)
+            out.putString("layP$i", t.layoutOverridePortrait)
         }
     }
 
@@ -768,10 +777,15 @@ class Browser {
         return !Session.engine.portraitPair
     }
 
-    /** 這個分頁在這個網址用哪一種版面（自動／手機版／電腦版）：無痕分頁只記在分頁上，一般分頁記在網站上。 */
-    fun layoutModeFor(t: Tab, url: String?): String =
-        if (t.incognito) t.layoutOverride ?: Prefs.LAYOUT_AUTO
-        else siteOf(url)?.let { prefs.siteLayout(it) } ?: Prefs.LAYOUT_AUTO
+    /**
+     * 這個分頁在這個網址用哪一種版面（自動／手機版／電腦版）：無痕分頁只記在分頁上，一般分頁記在網站上。
+     * 橫屏和豎屏分開記，看目前的方向用哪一份。
+     */
+    fun layoutModeFor(t: Tab, url: String?): String {
+        val portrait = Session.portraitWanted
+        return if (t.incognito) (if (portrait) t.layoutOverridePortrait else t.layoutOverride) ?: Prefs.LAYOUT_AUTO
+        else siteOf(url)?.let { prefs.siteLayout(it, portrait) } ?: Prefs.LAYOUT_AUTO
+    }
 
     /** 這個網址要用電腦版嗎：網站有選手機版／電腦版就照選的，自動就依網站和顯示模式決定。 */
     fun desktopFor(t: Tab, url: String?): Boolean = when (layoutModeFor(t, url)) {
@@ -870,14 +884,17 @@ class Browser {
     fun setDesktop(on: Boolean) = setLayoutMode(if (on) Prefs.LAYOUT_DESKTOP else Prefs.LAYOUT_MOBILE)
 
     /**
-     * 選目前網站的版面：自動／手機版／電腦版。只記在這個網站上（下次開同一個網站照這個設定），
+     * 選目前網站的版面：自動／手機版／電腦版。只記在這個網站、目前的方向（橫屏或豎屏）上，
      * 無痕分頁只記在這個分頁上（記了就留下去過這個網站的紀錄）。
      */
     fun setLayoutMode(mode: String) {
         val t = tab
         val url = t.url.ifBlank { t.web.url }
-        if (t.incognito) t.layoutOverride = mode.takeIf { it != Prefs.LAYOUT_AUTO }
-        else siteOf(url)?.let { prefs.setSiteLayout(it, mode) }
+        val portrait = Session.portraitWanted
+        if (t.incognito) {
+            val v = mode.takeIf { it != Prefs.LAYOUT_AUTO }
+            if (portrait) t.layoutOverridePortrait = v else t.layoutOverride = v
+        } else siteOf(url)?.let { prefs.setSiteLayout(it, mode, portrait) }
         val on = desktopFor(t, url)
         if (t.desktop != on) applyDesktop(t, on)
         Session.ui?.onDesktopModeChanged()
@@ -904,10 +921,10 @@ class Browser {
     }
 
     /**
-     * 換了顯示模式（例如進出雙分頁）：自動版面的分頁要換成新模式的版面。
+     * 換了顯示模式（例如進出雙分頁、橫豎屏）：分頁要換成新模式的版面。
      * 看得到的分頁馬上重新載入，其他分頁等切過去時才換（不一次重載所有分頁）。
      */
-    private fun reapplyAutoLayout() {
+    fun reapplyAutoLayout() {
         tabs.forEach { t ->
             if (t.pendingLoad || t.pendingState != null) return@forEach // 還沒載入的分頁載入時就會用新版面
             val url = t.url.ifBlank { t.web.url }

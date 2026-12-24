@@ -282,6 +282,7 @@ class Icon(private val kind: String, color: Int, private val sizePx: Int) : Draw
             }
             "tabs" -> { rr(4f, 7f, 16f, 20f, 2.5f); m(8f, 4f); l(18f, 4f); path.quadTo(20f, 4f, 20f, 6f); l(20f, 16f) }
             "bookmark" -> { m(7f, 4f); l(17f, 4f); l(17f, 20f); l(12f, 16f); l(7f, 20f); path.close() }
+            "folder" -> { m(3.5f, 18.5f); l(3.5f, 6f); l(9.5f, 6f); l(11.5f, 8.5f); l(20.5f, 8.5f); l(20.5f, 18.5f); path.close() }
             "history" -> { circle(12f, 12f, 8f); m(12f, 7.5f); l(12f, 12f); l(15f, 14f) }
             "pdf" -> { m(6f, 3.5f); l(14f, 3.5f); l(18.5f, 8f); l(18.5f, 20.5f); l(6f, 20.5f); path.close(); m(14f, 3.5f); l(14f, 8f); l(18.5f, 8f); m(9f, 13f); l(15.5f, 13f); m(9f, 16.5f); l(13.5f, 16.5f) }
             "settings" -> {
@@ -327,6 +328,8 @@ class Icon(private val kind: String, color: Int, private val sizePx: Int) : Draw
             "mail" -> { rr(3f, 5.5f, 21f, 18.5f, 2f); m(3.5f, 7f); l(12f, 13f); l(20.5f, 7f) }
             "download" -> { m(12f, 4f); l(12f, 15f); m(7.5f, 10.5f); l(12f, 15f); l(16.5f, 10.5f); m(5f, 19.5f); l(19f, 19.5f) }
             "copy" -> { rr(8f, 8f, 20f, 20f, 2.5f); m(16f, 8f); l(16f, 5.5f); path.quadTo(16f, 4f, 14.5f, 4f); l(5.5f, 4f); path.quadTo(4f, 4f, 4f, 5.5f); l(4f, 14.5f); path.quadTo(4f, 16f, 5.5f, 16f); l(8f, 16f) }
+            "transfer" -> { m(8f, 19.5f); l(8f, 4.5f); m(4f, 8.5f); l(8f, 4.5f); l(12f, 8.5f); m(16f, 4.5f); l(16f, 19.5f); m(12f, 15.5f); l(16f, 19.5f); l(20f, 15.5f) }
+            "upload" -> { m(12f, 15f); l(12f, 4f); m(7.5f, 8.5f); l(12f, 4f); l(16.5f, 8.5f); m(5f, 19.5f); l(19f, 19.5f) }
             "share" -> { circle(17.5f, 6f, 2.5f); circle(6.5f, 12f, 2.5f); circle(17.5f, 18f, 2.5f); m(8.7f, 10.8f); l(15.3f, 7.2f); m(8.7f, 13.2f); l(15.3f, 16.8f) }
             "select" -> { rr(4f, 6f, 20f, 18f, 1.5f); m(8f, 10f); l(16f, 10f); m(8f, 14f); l(13f, 14f) }
             "play" -> { m(8f, 5f); l(19f, 12f); l(8f, 19f); path.close() }

@@ -831,6 +831,7 @@ object Session {
             if (engine.compact != (need > 0) || engine.dispW < need) { rebuild(afterUi); return }
         }
         refreshUi(afterUi)
+        browser?.reapplyAutoLayout() // 橫豎屏的版面分開記：方向換了就換成那一份（一樣的不會重新載入）
     }
 
     /** 長按 Select：橫屏 → 豎屏 → 逆轉豎屏（轉另一個方向）→ 橫屏。 */
@@ -1086,6 +1087,7 @@ object Session {
         val u = ui
         // 浮動小選單開著（例如書籤的長按選單）：只關選單，底下的選單頁留著
         if (u != null && u.dismissSheet()) return
+        if (u != null && u.leaveBookmarkFolder()) return // 在書籤文件夾裡：先回到外層
         if (u != null && u.panelOpen) { u.closeAll(); return }
         if (engine.exitCustomView()) return
         if (engine.dismissPopup()) return
@@ -1177,12 +1179,53 @@ object Session {
         }
     }
 
+    /** 書籤頁的「匯入」：選一個瀏覽器匯出的書籤檔（HTML）。 */
+    fun pickBookmarkFile() {
+        val a = dialogActivity() ?: return
+        // 不限制類型：有些檔案管理員把 .html 標成未知類型，限制了就選不到（讀進來後會檢查內容）
+        val i = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+        try {
+            @Suppress("DEPRECATION")
+            a.startActivityForResult(i, REQ_BOOKMARKS)
+        } catch (e: Exception) {
+            ui?.flash(L.t("找不到檔案管理員", "找不到文件管理器", "No file picker available"))
+        }
+    }
+
+    /**
+     * 從檔案選擇器回來後要打開選單頁的事：等下屏交接完再做。
+     * 選檔案時上屏被蓋住，下屏換成獨立的畫面；回來時再換回去，介面會重建一次，太早打開的頁面會跟著不見。
+     */
+    private fun whenSettled(tries: Int = 0, f: (BrowserUi) -> Unit) {
+        main.postDelayed({
+            val u = ui
+            val busy = u == null || main.hasCallbacks(layoutRunnable) || screens.values.any { it.isFinishing }
+            if (busy && tries < 30) whenSettled(tries + 1, f) else u?.let(f)
+        }, if (tries == 0) 250L else 100L)
+    }
+
     fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
+        if (requestCode == REQ_BOOKMARKS) {
+            val uri = data?.data?.takeIf { resultCode == Activity.RESULT_OK } ?: return true
+            Thread {
+                val found = try {
+                    app.contentResolver.openInputStream(uri)?.use { input ->
+                        // 選錯成很大的檔案（影片之類）時不要整個讀進記憶體
+                        val out = java.io.ByteArrayOutputStream()
+                        val buf = ByteArray(64 * 1024)
+                        while (out.size() <= BookmarkFile.MAX_BYTES) { val n = input.read(buf); if (n < 0) break; out.write(buf, 0, n) }
+                        if (out.size() > BookmarkFile.MAX_BYTES) null else BookmarkFile.parse(out.toString("UTF-8"))
+                    }
+                } catch (_: Exception) { null }
+                whenSettled { it.offerBookmarkImport(found.orEmpty()) }
+            }.start()
+            return true
+        }
         if (requestCode == REQ_SCRIPT) {
             val uri = data?.data?.takeIf { resultCode == Activity.RESULT_OK } ?: return true
             Thread {
                 val code = try { app.contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) } } catch (_: Exception) { null }
-                main.post { ui?.offerScriptInstall(code, null) }
+                whenSettled { it.offerScriptInstall(code, null) }
             }.start()
             return true
         }
@@ -1219,6 +1262,7 @@ object Session {
     private const val REQ_FILE = 42
     private const val REQ_PDF = 43
     private const val REQ_SCRIPT = 44
+    private const val REQ_BOOKMARKS = 45
 }
 
 @Suppress("DEPRECATION")

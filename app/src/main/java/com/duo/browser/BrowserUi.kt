@@ -979,7 +979,7 @@ class BrowserUi(
     private fun openSegment(i: Int) {
         when (i) {
             0 -> showHome()
-            1 -> showBookmarks()
+            1 -> { bookmarkFolder = null; bookmarkLimit = BOOKMARK_PAGE; showBookmarks() }
             2 -> showHistory()
             else -> showSettings()
         }
@@ -1640,64 +1640,236 @@ class BrowserUi(
     }
 
     /**
-     * 書籤頁長按書籤（原地放開）的小選單：開啟、在新分頁開啟、在無痕分頁開啟、重新命名、刪除。
+     * 書籤頁長按書籤（原地放開）的小選單：開啟、在新分頁開啟、在無痕分頁開啟、移到文件夾、重新命名、刪除。
      * 和長按連結的選單同一種樣式、同一層（手把十字鍵選、確定鍵按、返回鍵關閉），出現在那張書籤旁邊；選單頁不收起。
      */
     private fun showBookmarkMenu(bm: Bookmark, anchor: View, onRemove: () -> Unit) {
+        val b = Session.browser ?: return
+        showMenuCard(bm.title.ifBlank { bm.url }, anchor) { card ->
+            menuItem(card, "link", L.t("開啟", "打开", "Open")) { b.load(bm.url); closeAll() }
+            menuItem(card, "tabs", L.t("在新分頁開啟", "在新标签页打开", "Open in new tab")) {
+                b.newTab(bm.url, switch = true); tabGroupIncognito = false; closeAll()
+            }
+            menuItem(card, "incognito", L.t("在無痕分頁開啟", "在无痕标签页打开", "Open in incognito tab")) {
+                if (!Incognito.supported) flash(L.t("這台裝置的 WebView 版本太舊，不支援無痕分頁", "这台设备的 WebView 版本太旧，不支持无痕标签页", "This device's WebView is too old for incognito tabs"))
+                else { b.newTab(bm.url, switch = true, incognito = true); tabGroupIncognito = true; closeAll() }
+            }
+            menuItem(card, "folder", L.t("移到文件夾", "移到文件夹", "Move to folder")) { pickBookmarkFolder(bm, anchor) }
+            menuItem(card, "text", L.t("重新命名", "重命名", "Rename")) { renameBookmark(bm) }
+            menuItem(card, "trash", L.t("刪除書籤", "删除书签", "Delete bookmark"), danger = true) { onRemove() }
+        }
+    }
+
+    /** 選書籤要放在哪個文件夾（列出其他文件夾，最後一項是新增）。關掉不選＝留在原處。 */
+    private fun pickBookmarkFolder(bm: Bookmark, anchor: View?) {
+        showMenuCard(L.t("放到哪個文件夾？", "放到哪个文件夹？", "Which folder?"), anchor) { card ->
+            if (anchor == null) menuItem(card, "bookmark", L.t("不放文件夾", "不放文件夹", "No folder")) {}
+            else if (bm.folder.isNotEmpty()) menuItem(card, "up", L.t("移到最外層", "移到最外层", "Out of folder")) { moveBookmark(bm, "") }
+            Session.prefs.bookmarkFolders().filter { it.name != bm.folder }.forEach { f ->
+                menuItem(card, "folder", f.name) { moveBookmark(bm, f.name) }
+            }
+            menuItem(card, "plus", L.t("新增文件夾", "新建文件夹", "New folder")) { newBookmarkFolder { moveBookmark(bm, it) } }
+        }
+    }
+
+    private fun moveBookmark(bm: Bookmark, folder: String) {
+        val l = Session.prefs.bookmarks()
+        val i = l.indexOf(bm)
+        if (i < 0) return
+        l[i] = bm.copy(folder = folder)
+        Session.prefs.saveBookmarks(l)
+        flash(if (folder.isEmpty()) L.t("已移到最外層", "已移到最外层", "Moved out of folder")
+            else L.t("已移到「$folder」", "已移到「$folder」", "Moved to \"$folder\""))
+        refreshBookmarkPage()
+    }
+
+    /** 問名稱並新增文件夾；同名的不新增，直接當作選了那一個。 */
+    private fun newBookmarkFolder(then: (String) -> Unit) {
+        showPrompt(L.t("文件夾名稱", "文件夹名称", "Folder name"), "", InputType.TYPE_CLASS_TEXT) { text ->
+            val name = text.trim()
+            if (name.isEmpty()) return@showPrompt
+            val l = Session.prefs.bookmarkFolders()
+            if (l.none { it.name == name }) { l.add(BookmarkFolder(name)); Session.prefs.saveBookmarkFolders(l) }
+            then(name)
+        }
+    }
+
+    private fun showFolderMenu(f: BookmarkFolder, anchor: View) {
+        showMenuCard(f.name, anchor) { card ->
+            menuItem(card, "folder", L.t("打開", "打开", "Open")) { openBookmarkFolder(f.name) }
+            menuItem(card, "text", L.t("重新命名", "重命名", "Rename")) { renameBookmarkFolder(f) }
+            menuItem(card, "trash", L.t("刪除文件夾", "删除文件夹", "Delete folder"), danger = true) { deleteBookmarkFolder(f, anchor) }
+        }
+    }
+
+    private fun renameBookmarkFolder(f: BookmarkFolder) {
+        showPrompt(L.t("重新命名文件夾", "重命名文件夹", "Rename folder"), f.name, InputType.TYPE_CLASS_TEXT) { text ->
+            val name = text.trim()
+            if (name.isEmpty() || name == f.name) return@showPrompt
+            val l = Session.prefs.bookmarkFolders()
+            if (l.any { it.name == name }) {
+                flash(L.t("已經有同名的文件夾", "已经有同名的文件夹", "A folder with that name already exists"))
+                return@showPrompt
+            }
+            val books = Session.prefs.bookmarks()
+            Session.prefs.saveBookmarkFolders(l.map { if (it == f) BookmarkFolder(name) else it })
+            Session.prefs.saveBookmarks(books.map { if (it.folder == f.name) it.copy(folder = name) else it })
+            if (bookmarkFolder == f.name) bookmarkFolder = name
+            flash(L.t("已重新命名", "已重命名", "Renamed"))
+            refreshBookmarkPage()
+        }
+    }
+
+    /** 刪除文件夾：裡面的書籤移到最外層，不會刪掉。有書籤時先問一次。 */
+    private fun deleteBookmarkFolder(f: BookmarkFolder, anchor: View?) {
+        val n = Session.prefs.bookmarks().count { it.folder == f.name }
+        fun go() {
+            // 先移書籤再刪文件夾：bookmarkFolders() 會把書籤還在用的文件夾補回來
+            Session.prefs.saveBookmarks(Session.prefs.bookmarks().map { if (it.folder == f.name) it.copy(folder = "") else it })
+            Session.prefs.saveBookmarkFolders(Session.prefs.bookmarkFolders().filter { it != f })
+            if (bookmarkFolder == f.name) bookmarkFolder = null
+            flash(L.t("文件夾已刪除", "文件夹已删除", "Folder deleted"))
+            refreshBookmarkPage()
+        }
+        if (n == 0) { go(); return }
+        showMenuCard(L.t("刪除「${f.name}」？裡面的 $n 個書籤會移到最外層", "删除「${f.name}」？里面的 $n 个书签会移到最外层",
+            "Delete \"${f.name}\"? Its $n bookmark(s) will be kept outside the folder"), anchor, titleLines = 4) { card ->
+            menuItem(card, "close", L.t("取消", "取消", "Cancel")) {}
+            menuItem(card, "trash", L.t("刪除文件夾", "删除文件夹", "Delete folder"), danger = true) { go() }
+        }
+    }
+
+    /** 書籤頁的「匯入／匯出」。 */
+    private fun showBookmarkTransfer(anchor: View) {
+        showMenuCard(L.t("書籤檔（HTML），可以和 Chrome、Edge、Firefox 互通", "书签文件（HTML），可以和 Chrome、Edge、Firefox 互通",
+            "Bookmark file (HTML), works with Chrome, Edge and Firefox"), anchor, titleLines = 3) { card ->
+            menuItem(card, "download", L.t("從檔案匯入", "从文件导入", "Import from file")) { Session.pickBookmarkFile() }
+            menuItem(card, "upload", L.t("匯出成檔案", "导出为文件", "Export to file")) { exportBookmarks() }
+        }
+    }
+
+    private fun exportBookmarks() {
+        val list = Session.prefs.bookmarks()
+        if (list.isEmpty()) { flash(L.t("還沒有書籤可以匯出", "还没有书签可以导出", "No bookmarks to export")); return }
+        val folders = Session.prefs.bookmarkFolders()
+        val name = "bookmarks-" + java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date()) + ".html"
+        Thread {
+            val saved = try { Downloads.saveBytes(name, "text/html", BookmarkFile.toHtml(folders, list).toByteArray()) } catch (_: Exception) { null }
+            Session.main.post {
+                Session.ui?.flash(if (saved == null) L.t("匯出失敗", "导出失败", "Export failed")
+                    else L.t("已匯出 ${list.size} 個書籤到「下載」資料夾：$saved", "已导出 ${list.size} 个书签到“下载”文件夹：$saved", "Exported ${list.size} bookmarks to Downloads: $saved"))
+            }
+        }.start()
+    }
+
+    /** 讀完書籤檔：先說會加入幾個、略過幾個，確認後才加入。只會增加，不會改動原本的書籤。 */
+    fun offerBookmarkImport(found: List<Bookmark>) {
+        if (found.isEmpty()) {
+            flash(L.t("這個檔案裡沒有書籤（要選瀏覽器匯出的 HTML 書籤檔）", "这个文件里没有书签（要选浏览器导出的 HTML 书签文件）",
+                "No bookmarks in this file (choose an HTML file exported from a browser)"))
+            return
+        }
+        val plan = BookmarkFile.plan(Session.prefs.bookmarks(), found)
+        val n = plan.add.size
+        if (n == 0) { flash(L.t("檔案裡的 ${found.size} 個書籤都已經有了", "文件里的 ${found.size} 个书签都已经有了", "You already have all ${found.size} bookmarks")); return }
+        // 開檔案選擇器時選單會收起來：先回到書籤頁，匯入後才看得到結果
+        if (Session.panelHostStale()) { Session.refreshUi { it.offerBookmarkImport(found) }; return }
+        openPanelPage { bookmarkFolder = null; bookmarkLimit = BOOKMARK_PAGE; showBookmarks(animate = false) }
+        val skip = if (plan.duplicates == 0) "" else L.t("（另有 ${plan.duplicates} 個重複，會略過）", "（另有 ${plan.duplicates} 个重复，会跳过）", " (${plan.duplicates} duplicate(s) will be skipped)")
+        showMenuCard(L.t("匯入 $n 個書籤？", "导入 $n 个书签？", "Import $n bookmark(s)?") + skip,
+            null, titleLines = 4) { card ->
+            menuItem(card, "download", L.t("匯入", "导入", "Import")) {
+                // 按下時重新比對一次：確認畫面開著的期間書籤可能變了
+                val cur = Session.prefs.bookmarks()
+                val add = BookmarkFile.plan(cur, found).add
+                val folders = (Session.prefs.bookmarkFolders() + add.filter { it.folder.isNotEmpty() }.map { BookmarkFolder(it.folder) }).distinct()
+                Session.prefs.saveBookmarks(cur + add)
+                Session.prefs.saveBookmarkFolders(folders)
+                flash(L.t("已匯入 ${add.size} 個書籤", "已导入 ${add.size} 个书签", "Imported ${add.size} bookmark(s)"))
+                refreshBookmarkState()
+                refreshBookmarkPage()
+            }
+            menuItem(card, "close", L.t("取消", "取消", "Cancel")) {}
+        }
+    }
+
+    private fun openBookmarkFolder(name: String?) {
+        val byPad = !panel.isInTouchMode
+        bookmarkFolder = name
+        bookmarkLimit = BOOKMARK_PAGE
+        showBookmarks()
+        if (byPad) listBox.post { firstFocusable(listBox)?.requestFocusFromTouch() }
+    }
+
+    /** 返回鍵：書籤頁正在看某個文件夾就回到外層（回傳 true），不關選單。 */
+    fun leaveBookmarkFolder(): Boolean {
+        if (panel.visibility != View.VISIBLE || editPanel.visibility == View.VISIBLE || gapBar.visibility == View.VISIBLE ||
+            listMode != ListMode.BOOKMARKS || bookmarkFolder == null) return false
+        openBookmarkFolder(null)
+        return true
+    }
+
+    private fun refreshBookmarkPage() {
+        if (panel.visibility == View.VISIBLE && listMode == ListMode.BOOKMARKS) showBookmarks(animate = false)
+    }
+
+    /** 選單頁上的浮動小選單：標題＋幾個選項（太多時可以捲動），出現在 [anchor] 旁邊；null = 畫面中間。 */
+    private fun showMenuCard(title: String, anchor: View?, titleLines: Int = 1, fill: (LinearLayout) -> Unit) {
         hideLinkMenu(animate = false)
         val host = panel.parent as? FrameLayout ?: return
-        val b = Session.browser ?: return
+        // 要在下面任何重排之前先記下位置：選了上一層選單後，原本的卡片可能已經不在畫面上
+        val al = anchor?.takeIf { it.isAttachedToWindow }?.let { a -> IntArray(2).also { a.getLocationInWindow(it) } }
+        val m = dp(10)
         val scrim = FrameLayout(ctx).apply {
             setBackgroundColor(0x33000000)
             isClickable = true
+            setPadding(0, m, 0, m)
             setOnClickListener { hideLinkMenu() }
             elevation = panel.elevation + dp(2)
         }
-        val card = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
+        val card = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+        val box = android.widget.ScrollView(ctx).apply {
             background = ShellDrawable(density, T.solid(0xF8), 16f, T.EDGE_STRONG, sheen = true)
             setPadding(dp(4), dp(4), dp(4), dp(4))
             isClickable = true
+            isFocusable = false
+            isVerticalScrollBarEnabled = false
             elevation = dp(8).toFloat()
+            addView(card)
         }
         card.addView(TextView(ctx).apply {
-            text = bm.title.ifBlank { bm.url }
-            textSize = 11f; setTextColor(T.TEXT3); isSingleLine = true
+            text = title
+            textSize = if (titleLines > 1) 13f else 11f
+            setTextColor(if (titleLines > 1) T.TEXT else T.TEXT3)
+            if (titleLines == 1) isSingleLine = true else maxLines = titleLines
             ellipsize = TextUtils.TruncateAt.END
             setPadding(dp(12), dp(6), dp(12), dp(4))
         })
-        menuItem(card, "link", L.t("開啟", "打开", "Open")) { b.load(bm.url); closeAll() }
-        menuItem(card, "tabs", L.t("在新分頁開啟", "在新标签页打开", "Open in new tab")) {
-            b.newTab(bm.url, switch = true); tabGroupIncognito = false; closeAll()
-        }
-        menuItem(card, "incognito", L.t("在無痕分頁開啟", "在无痕标签页打开", "Open in incognito tab")) {
-            if (!Incognito.supported) flash(L.t("這台裝置的 WebView 版本太舊，不支援無痕分頁", "这台设备的 WebView 版本太旧，不支持无痕标签页", "This device's WebView is too old for incognito tabs"))
-            else { b.newTab(bm.url, switch = true, incognito = true); tabGroupIncognito = true; closeAll() }
-        }
-        menuItem(card, "text", L.t("重新命名", "重命名", "Rename")) { renameBookmark(bm) }
-        menuItem(card, "trash", L.t("刪除書籤", "删除书签", "Delete bookmark"), danger = true) { onRemove() }
+        fill(card)
         val cw = dp(232)
-        scrim.addView(card, FrameLayout.LayoutParams(cw, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
+        scrim.addView(box, FrameLayout.LayoutParams(cw, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
         host.addView(scrim, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         linkSheet = scrim; linkCard = card
-        card.visibility = View.INVISIBLE
-        card.post {
-            // 放在那張書籤卡片的中間偏右；下面放不下就往上
+        menuBtn.visibility = View.GONE
+        box.visibility = View.INVISIBLE
+        box.post {
+            // 放在那張卡片的中間偏下；下面放不下就往上
             val sl = IntArray(2).also { scrim.getLocationInWindow(it) }
-            val al = IntArray(2).also { anchor.getLocationInWindow(it) }
             val W = scrim.width.toFloat(); val H = scrim.height.toFloat()
-            val ch = card.height.toFloat(); val m = dp(10).toFloat()
-            val ax = (al[0] - sl[0]).toFloat(); val ay = (al[1] - sl[1]).toFloat()
-            val x = ax + anchor.width / 2f - cw / 2f
-            var y = ay + anchor.height * 0.6f
-            if (y + ch > H - m) y = ay + anchor.height * 0.4f - ch
-            card.translationX = x.coerceIn(m, (W - cw - m).coerceAtLeast(m))
-            card.translationY = y.coerceIn(m, (H - ch - m).coerceAtLeast(m))
-            card.visibility = View.VISIBLE
-            card.pivotX = cw / 2f; card.pivotY = 0f
-            card.scaleX = 0.92f; card.scaleY = 0.92f; card.alpha = 0f
-            card.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(T.DUR).setInterpolator(T.EASE).start()
-            if (!card.isInTouchMode) firstFocusable(card)?.requestFocusFromTouch()
+            val ch = box.height.toFloat(); val mf = m.toFloat()
+            var x = (W - cw) / 2f; var y = (H - ch) / 2f
+            if (al != null && anchor != null) {
+                x = al[0] - sl[0] + anchor.width / 2f - cw / 2f
+                y = al[1] - sl[1] + anchor.height * 0.6f
+                if (y + ch > H - mf) y = al[1] - sl[1] + anchor.height * 0.4f - ch
+            }
+            box.translationX = x.coerceIn(mf, (W - cw - mf).coerceAtLeast(mf))
+            box.translationY = y.coerceIn(mf, (H - ch - mf).coerceAtLeast(mf)) - mf // 減掉 scrim 的上邊距
+            box.visibility = View.VISIBLE
+            box.pivotX = cw / 2f; box.pivotY = 0f
+            box.scaleX = 0.92f; box.scaleY = 0.92f; box.alpha = 0f
+            box.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(T.DUR).setInterpolator(T.EASE).start()
+            if (!box.isInTouchMode) firstFocusable(card)?.requestFocusFromTouch()
         }
         scrim.alpha = 0f
         scrim.animate().alpha(1f).setDuration(T.DUR).setInterpolator(T.EASE).start()
@@ -2081,7 +2253,8 @@ class BrowserUi(
                 closeAll()
             }
             PadAction.BACK, PadAction.MENU ->
-                if (editPanel.visibility == View.VISIBLE) closeEditor(blur = true) else closeAll()
+                if (editPanel.visibility == View.VISIBLE) closeEditor(blur = true)
+                else if (action != PadAction.BACK || !leaveBookmarkFolder()) closeAll()
             else -> {}
         }
         return true
@@ -2127,12 +2300,16 @@ class BrowserUi(
             val title = web.title?.takeIf { it.isNotBlank() } ?: url
             showPrompt(L.t("書籤名稱", "书签名称", "Bookmark name"), title, InputType.TYPE_CLASS_TEXT) { text ->
                 val l = Session.prefs.bookmarks()
-                if (l.none { it.url == url }) {
-                    l.add(Bookmark(text.trim().ifEmpty { title }, url))
+                val bm = Bookmark(text.trim().ifEmpty { title }, url)
+                val added = l.none { it.url == url }
+                if (added) {
+                    l.add(bm)
                     Session.prefs.saveBookmarks(l)
                     flash(L.t("已加入書籤", "已加入书签", "Bookmark added"))
                 }
                 bookmarkChanged()
+                // 有文件夾時接著問要放哪一個（書籤已經存好了，關掉不選就留在最外層）
+                if (added && Session.prefs.bookmarkFolders().isNotEmpty()) pickBookmarkFolder(bm, null)
             }
             return
         }
@@ -2147,7 +2324,7 @@ class BrowserUi(
         refreshBookmarkState()
         menuBookmarkBtn?.let { b -> b.animate().scaleX(1.25f).scaleY(1.25f).setDuration(110).withEndAction {
             b.animate().scaleX(1f).scaleY(1f).setDuration(260).setInterpolator(T.SPRING).start() }.start() }
-        if (panel.visibility == View.VISIBLE && listMode == ListMode.BOOKMARKS) showBookmarks(animate = false)
+        refreshBookmarkPage()
     }
 
     /** 換頁：清空清單、切頁籤、捲到頂端。 */
@@ -2407,7 +2584,7 @@ class BrowserUi(
 
     /** 分頁的拖動排序（拖動期間不重建分頁頁，拖完才重建）。 */
     private fun enableTabDrag(b: Browser, t: Tab, frame: FrameLayout, body: View, grid: Boolean) =
-        enableReorderDrag(t, frame, body, grid, isTab = true,
+        enableReorderDrag(t, frame, body, grid, L.t("分頁", "标签页", "tab"),
             onStart = { draggingTab = true },
             onDrop = { dragged, after -> draggingTab = false; b.moveTab(dragged as Tab, t, after) },
             onEnd = {
@@ -2420,22 +2597,23 @@ class BrowserUi(
 
     /** 書籤的拖動排序：放開後存檔並重建書籤頁。 */
     private fun enableBookmarkDrag(bm: Bookmark, frame: FrameLayout, body: View, grid: Boolean, onRemove: () -> Unit) =
-        enableReorderDrag(bm, frame, body, grid, isTab = false,
+        enableReorderDrag(bm, frame, body, grid, L.t("書籤", "书签", "bookmark"),
             onStart = {},
             onDrop = { dragged, after ->
-                val d = dragged as Bookmark
                 val l = Session.prefs.bookmarks()
-                fun idx(x: Bookmark) = l.indexOfFirst { it.url == x.url && it.title == x.title }
-                val from = idx(d)
-                if (from >= 0 && idx(bm) >= 0 && from != idx(bm)) {
-                    val item = l.removeAt(from)
-                    l.add(idx(bm) + if (after) 1 else 0, item)
-                    Session.prefs.saveBookmarks(l)
-                }
+                if (moveNextTo(l, dragged as Bookmark, bm, after)) Session.prefs.saveBookmarks(l)
                 frame.post { if (listMode == ListMode.BOOKMARKS) showBookmarks(animate = false) }
             },
             onEnd = { if (listMode == ListMode.BOOKMARKS) showBookmarks(animate = false) },
             onHold = { showBookmarkMenu(bm, frame, onRemove) })
+
+    /** 把 [item] 移到 [target] 的前面或後面（[after]）；找不到或同一個就不動，回傳 false。 */
+    private fun <E> moveNextTo(l: MutableList<E>, item: E, target: E, after: Boolean): Boolean {
+        if (item == target || item !in l || target !in l) return false
+        l.remove(item)
+        l.add(l.indexOf(target) + if (after) 1 else 0, item)
+        return true
+    }
 
     /** 書籤選單的「重新命名」：輸入框預填原名稱。 */
     private fun renameBookmark(bm: Bookmark) {
@@ -2443,9 +2621,9 @@ class BrowserUi(
             val name = text.trim()
             if (name.isEmpty()) return@showPrompt
             val l = Session.prefs.bookmarks()
-            val i = l.indexOfFirst { it.url == bm.url && it.title == bm.title }
+            val i = l.indexOf(bm)
             if (i >= 0 && l[i].title != name) {
-                l[i] = Bookmark(name, bm.url)
+                l[i] = bm.copy(title = name)
                 Session.prefs.saveBookmarks(l)
                 flash(L.t("已重新命名", "已重命名", "Renamed"))
             }
@@ -2457,11 +2635,11 @@ class BrowserUi(
     private var reorderMovedAway = false
 
     /**
-     * 長按開始拖動（分頁、書籤共用）。拖到另一張卡片上時，那張卡片的左邊或右邊（條列是上面或下面）
+     * 長按開始拖動（分頁、書籤、文件夾共用，[what] 是提示裡的名稱）。拖到另一張卡片上時，那張卡片的左邊或右邊（條列是上面或下面）
      * 出現一條亮線，表示放開後會插在那裡；放開就移過去。
      */
     private fun enableReorderDrag(
-        item: Any, frame: FrameLayout, body: View, grid: Boolean, isTab: Boolean,
+        item: Any, frame: FrameLayout, body: View, grid: Boolean, what: String,
         onStart: () -> Unit, onDrop: (dragged: Any, after: Boolean) -> Unit, onEnd: () -> Unit,
         onHold: (() -> Unit)? = null,
     ) {
@@ -2505,7 +2683,6 @@ class BrowserUi(
             val ok = frame.startDragAndDrop(android.content.ClipData.newPlainText("item", ""), shadow, item, 0)
             if (ok) {
                 frame.alpha = 0.35f
-                val what = if (isTab) L.t("分頁", "标签页", "tab") else L.t("書籤", "书签", "bookmark")
                 val tip = if (grid) L.t("拖到${what}的左邊或右邊，亮線處就是新位置", "拖到${what}的左边或右边，亮线处就是新位置", "Drop on the left or right of a $what — the glowing line shows where it goes")
                     else L.t("拖到${what}的上面或下面，亮線處就是新位置", "拖到${what}的上面或下面，亮线处就是新位置", "Drop above or below a $what — the glowing line shows where it goes")
                 flash(if (onHold == null) tip else tip + L.t("；直接放開開啟選單", "；直接放开打开菜单", "; release for options"))
@@ -2513,7 +2690,7 @@ class BrowserUi(
             ok
         }
         frame.setOnDragListener { v, e ->
-            // 只接受同一種東西（分頁只能放到分頁上、書籤只能放到書籤上）
+            // 只接受同一種東西（分頁只能放到分頁上、書籤放到書籤上、文件夾放到文件夾上）
             val dragged = e.localState?.takeIf { it.javaClass == item.javaClass }
             when (e.action) {
                 android.view.DragEvent.ACTION_DRAG_STARTED -> { dropped = false; dragged != null }
@@ -2570,23 +2747,122 @@ class BrowserUi(
         Motion.polish(this)
     }
 
-    /** 書籤頁。 */
+    /** 書籤頁正在看的文件夾；null = 最外層。 */
+    private var bookmarkFolder: String? = null
+
+    /** 書籤頁一次最多畫幾張：匯入後可能有上千個，全部畫出來會卡住。 */
+    private var bookmarkLimit = BOOKMARK_PAGE
+
+    /** 書籤頁：最外層先列文件夾再列書籤；點文件夾進去看裡面的書籤。 */
     private fun showBookmarks(animate: Boolean = true) {
         beginPage(ListMode.BOOKMARKS, 1)
-        val list = Session.prefs.bookmarks()
-        if (list.isEmpty()) {
-            emptyState("star", L.t("還沒有書籤", "还没有书签", "No bookmarks yet"),
-                L.t("在網頁上按網址列旁的 ☆ 加入", "在网页上按地址栏旁的 ☆ 加入", "Tap ☆ next to the address bar to add one"))
+        val grid = Session.prefs.bookmarksGrid
+        val folders = Session.prefs.bookmarkFolders()
+        val folder = folders.firstOrNull { it.name == bookmarkFolder }
+        if (folder == null) bookmarkFolder = null
+        val all = Session.prefs.bookmarks()
+        val list = all.filter { it.folder == (folder?.name ?: "") }
+
+        val head = hRow().apply { setPadding(dp(4), 0, dp(12), dp(6)); clipChildren = false; clipToPadding = false } // 手把焦點框放大時不要被切掉
+        fun headLp() = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)).apply { marginStart = dp(6) }
+        if (folder != null) {
+            head.addView(choice(L.t("書籤", "书签", "Bookmarks"), "back", false) { openBookmarkFolder(null) }, headLp())
+            head.addView(TextView(ctx).apply {
+                text = folder.name; textSize = 16f; setTextColor(T.TEXT); typeface = Typeface.DEFAULT_BOLD
+                isSingleLine = true; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(14), 0, dp(8), 0)
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            head.addView(iconBtn("text", L.t("重新命名文件夾", "重命名文件夹", "Rename folder"), sizeDp = 40, iconDp = 18) { renameBookmarkFolder(folder) })
+            head.addView(iconBtn("trash", L.t("刪除文件夾", "删除文件夹", "Delete folder"), sizeDp = 40, iconDp = 18) { deleteBookmarkFolder(folder, null) })
         } else {
-            fun remove(bm: Bookmark) {
-                val l = Session.prefs.bookmarks()
-                l.indexOfFirst { it.url == bm.url && it.title == bm.title }.takeIf { it >= 0 }?.let { l.removeAt(it) }
-                Session.prefs.saveBookmarks(l); refreshBookmarkState(); showBookmarks(animate = false)
-            }
-            val views = list.map { bm -> bookmarkCard(bm, Session.prefs.bookmarksGrid, { Session.browser?.load(bm.url); closeAll() }) { remove(bm) } }
-            if (Session.prefs.bookmarksGrid) addGrid(views, 104) else addList(views, 64)
+            head.addView(View(ctx), LinearLayout.LayoutParams(0, 1, 1f))
+            lateinit var transfer: View
+            transfer = choice(L.t("匯入／匯出", "导入／导出", "Import / export"), "transfer", false) { showBookmarkTransfer(transfer) }
+            head.addView(transfer, headLp())
+            head.addView(choice(L.t("新增文件夾", "新建文件夹", "New folder"), "plus", false) { newBookmarkFolder { refreshBookmarkPage() } }, headLp())
+        }
+        listBox.addView(head)
+
+        fun remove(bm: Bookmark) {
+            val l = Session.prefs.bookmarks()
+            l.remove(bm)
+            Session.prefs.saveBookmarks(l); refreshBookmarkState(); showBookmarks(animate = false)
+        }
+        val views = (if (folder == null) folders.map { f -> folderCard(f, all.count { it.folder == f.name }, grid) } else emptyList()) +
+            list.take(bookmarkLimit).map { bm -> bookmarkCard(bm, grid, { Session.browser?.load(bm.url); closeAll() }) { remove(bm) } }
+        when {
+            views.isNotEmpty() -> if (grid) addGrid(views, 104) else addList(views, 64)
+            folder != null -> emptyState("folder", L.t("文件夾是空的", "文件夹是空的", "This folder is empty"),
+                L.t("長按書籤，選「移到文件夾」", "长按书签，选「移到文件夹」", "Long-press a bookmark and choose Move to folder"))
+            else -> emptyState("star", L.t("還沒有書籤", "还没有书签", "No bookmarks yet"),
+                L.t("在網頁上按網址列旁的 ☆ 加入", "在网页上按地址栏旁的 ☆ 加入", "Tap ☆ next to the address bar to add one"))
+        }
+        if (list.size > bookmarkLimit) {
+            listBox.addView(btn(L.t("顯示更多", "显示更多", "Show more") + " (${list.size - bookmarkLimit})", icon = "down") {
+                // 重畫會捲回最上面：捲回原本的位置，接著往下看
+                val y = listScroll.scrollY
+                val byPad = !panel.isInTouchMode
+                val next = listBox.childCount - 1
+                bookmarkLimit += BOOKMARK_PAGE
+                showBookmarks(animate = false)
+                listScroll.post {
+                    listScroll.scrollTo(0, y)
+                    if (byPad) (listBox.getChildAt(next) as? ViewGroup)?.let { firstFocusable(it) }?.requestFocusFromTouch()
+                }
+            })
         }
         if (animate) Motion.stagger(listBox)
+    }
+
+    /** 文件夾卡片（方塊或條列）：圖示、名稱、書籤數量；長按可以排序或打開小選單。 */
+    private fun folderCard(f: BookmarkFolder, count: Int, grid: Boolean): View {
+        val frame = FrameLayout(ctx).apply { clipChildren = false; clipToPadding = false }
+        val body = LinearLayout(ctx).apply {
+            orientation = if (grid) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+            if (!grid) gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(if (grid) 12 else 8), dp(14), dp(if (grid) 12 else 8))
+            isFocusable = true
+            background = pillBg(18f)
+            contentDescription = f.name
+            setOnClickListener { openBookmarkFolder(f.name) }
+            Motion.polish(this)
+        }
+        val icon = ImageView(ctx).apply { setImageDrawable(Icon("folder", T.ACCENT, dp(24))); scaleType = ImageView.ScaleType.CENTER }
+        val countView = TextView(ctx).apply {
+            text = L.t("$count 個書籤", "$count 个书签", if (count == 1) "1 bookmark" else "$count bookmarks")
+            textSize = 12f; setTextColor(T.TEXT3); isSingleLine = true; ellipsize = TextUtils.TruncateAt.END
+        }
+        val nameView = TextView(ctx).apply {
+            text = f.name; textSize = 15f; setTextColor(T.TEXT)
+            maxLines = if (grid) 2 else 1; ellipsize = TextUtils.TruncateAt.END; setLineSpacing(0f, 1.08f)
+        }
+        if (grid) {
+            val head = hRow()
+            head.addView(icon, LinearLayout.LayoutParams(dp(26), dp(26)))
+            countView.setPadding(dp(8), 0, 0, 0)
+            head.addView(countView, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            body.addView(head)
+            nameView.setPadding(0, dp(10), dp(6), 0)
+            body.addView(nameView)
+        } else {
+            body.addView(icon, LinearLayout.LayoutParams(dp(26), dp(26)).apply { marginStart = dp(4); marginEnd = dp(14) })
+            val texts = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+            texts.addView(nameView)
+            countView.setPadding(0, dp(2), 0, 0)
+            texts.addView(countView)
+            body.addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            body.addView(ImageView(ctx).apply { setImageDrawable(Icon("chevron", T.TEXT3, dp(20))) }, LinearLayout.LayoutParams(dp(22), dp(22)))
+        }
+        frame.addView(body, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        enableReorderDrag(f, frame, body, grid, L.t("文件夾", "文件夹", "folder"),
+            onStart = {},
+            onDrop = { dragged, after ->
+                val l = Session.prefs.bookmarkFolders()
+                if (moveNextTo(l, dragged as BookmarkFolder, f, after)) Session.prefs.saveBookmarkFolders(l)
+                frame.post { if (listMode == ListMode.BOOKMARKS) showBookmarks(animate = false) }
+            },
+            onEnd = { if (listMode == ListMode.BOOKMARKS) showBookmarks(animate = false) },
+            onHold = { showFolderMenu(f, frame) })
+        return frame
     }
 
     /** 書籤卡片（方塊或條列）：網站標誌、網域、標題；右邊刪除。 */
@@ -2867,7 +3143,13 @@ class BrowserUi(
         fillLayoutPick()
         layoutPickRefresh = { fillLayoutPick() }
         // 標題要短：右邊三個選項佔掉大部分寬度（自動 = B 站、動畫瘋用電腦版，其他網站雙分頁時用手機版）
-        row(gen, "desktop", L.t("網頁版面", "网页版面", "Layout"), null, trailing = layoutPick)
+        // 橫屏、豎屏分開記：只顯示、也只改目前方向的那一份（沒開豎屏模式就不用標）
+        row(gen, "desktop", L.t("網頁版面", "网页版面", "Layout"),
+            when {
+                !p.portraitMode || Session.splitMode -> null
+                Session.portraitWanted -> L.t("豎屏的設定", "竖屏的设置", "For portrait")
+                else -> L.t("橫屏的設定", "横屏的设置", "For landscape")
+            }, trailing = layoutPick)
         // − ＋ 每次 128px；點這一列可以直接輸入數字（範圍 DESKTOP_MIN～DESKTOP_MAX）
         valueRow(gen, "width", L.t("電腦版版面寬度", "电脑版页面宽度", "Desktop layout width"),
             L.t("點這裡可輸入數值", "点这里可输入数值", "Tap to enter a value"), { "${p.desktopWidth}px" },
@@ -3917,6 +4199,7 @@ class BrowserUi(
         /** 電腦版版面寬度的範圍（px）。 */
         const val DESKTOP_MIN = 640
         const val DESKTOP_MAX = 2560
+        private const val BOOKMARK_PAGE = 120
         /** 無痕模式的選單底色（Chrome 無痕的中性深灰） */
     }
 }

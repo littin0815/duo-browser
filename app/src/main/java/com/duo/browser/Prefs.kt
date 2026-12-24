@@ -4,7 +4,11 @@ import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 
-data class Bookmark(val title: String, val url: String)
+/** folder = 所在的文件夾名稱；空字串 = 最外層。 */
+data class Bookmark(val title: String, val url: String, val folder: String = "")
+
+/** 書籤文件夾（只有一層，名稱不重複）。 */
+data class BookmarkFolder(val name: String)
 
 /** 所有使用者設定都存在 SharedPreferences。 */
 class Prefs(ctx: Context) {
@@ -161,16 +165,28 @@ class Prefs(ctx: Context) {
     /**
      * 每個網站的版面：LAYOUT_MOBILE / LAYOUT_DESKTOP；沒記錄 = LAYOUT_AUTO（依網站和顯示模式自動決定）。
      * 換成三檔時用新的記錄（舊的「這個網站用電腦版」記錄不沿用，全部回到自動）。
+     * 橫屏和豎屏各記一份，互不影響。
      */
-    fun siteLayout(site: String): String {
-        val o = try { JSONObject(sp.getString("siteLayout", "{}") ?: "{}") } catch (e: Exception) { JSONObject() }
+    fun siteLayout(site: String, portrait: Boolean): String {
+        val o = siteLayouts(portrait)
         return o.optString(site, LAYOUT_AUTO).takeIf { it == LAYOUT_MOBILE || it == LAYOUT_DESKTOP } ?: LAYOUT_AUTO
     }
 
-    fun setSiteLayout(site: String, mode: String) {
-        val o = try { JSONObject(sp.getString("siteLayout", "{}") ?: "{}") } catch (e: Exception) { JSONObject() }
+    fun setSiteLayout(site: String, mode: String, portrait: Boolean) {
+        val o = siteLayouts(portrait)
         if (mode == LAYOUT_AUTO) o.remove(site) else o.put(site, mode)
-        sp.edit().putString("siteLayout", o.toString()).apply()
+        sp.edit().putString(if (portrait) "siteLayoutPortrait" else "siteLayout", o.toString()).apply()
+    }
+
+    private fun siteLayouts(portrait: Boolean): JSONObject = try {
+        JSONObject(sp.getString(if (portrait) "siteLayoutPortrait" else "siteLayout", "{}") ?: "{}")
+    } catch (e: Exception) { JSONObject() }
+
+    init {
+        // 舊版橫豎屏共用一份：第一次開新版時複製一份給豎屏，更新後畫面不會突然變；之後各改各的
+        if (!sp.contains("siteLayoutPortrait")) {
+            sp.edit().putString("siteLayoutPortrait", sp.getString("siteLayout", "{}") ?: "{}").apply()
+        }
     }
 
     /**
@@ -250,7 +266,7 @@ class Prefs(ctx: Context) {
             val arr = JSONArray(raw)
             MutableList(arr.length()) { i ->
                 val o = arr.getJSONObject(i)
-                Bookmark(o.optString("t"), o.optString("u"))
+                Bookmark(o.optString("t"), o.optString("u"), o.optString("f"))
             }
         } catch (e: Exception) {
             DEFAULT_BOOKMARKS.toMutableList()
@@ -259,9 +275,25 @@ class Prefs(ctx: Context) {
 
     fun saveBookmarks(list: List<Bookmark>) {
         val arr = JSONArray()
-        list.forEach { arr.put(JSONObject().put("t", it.title).put("u", it.url)) }
+        list.forEach { b ->
+            arr.put(JSONObject().put("t", b.title).put("u", b.url).apply { if (b.folder.isNotEmpty()) put("f", b.folder) })
+        }
         sp.edit().putString("bookmarks", arr.toString()).apply()
     }
+
+    /** 書籤文件夾，依顯示順序。書籤裡有、清單裡沒有的文件夾補在最後，書籤才不會找不到。 */
+    fun bookmarkFolders(): MutableList<BookmarkFolder> {
+        val saved = try {
+            val arr = JSONArray(sp.getString("bookmarkFolders", "[]"))
+            List(arr.length()) { arr.optString(it) }
+        } catch (e: Exception) {
+            emptyList()
+        }
+        return (saved + bookmarks().map { it.folder }).filter { it.isNotEmpty() }.distinct().map { BookmarkFolder(it) }.toMutableList()
+    }
+
+    fun saveBookmarkFolders(list: List<BookmarkFolder>) =
+        sp.edit().putString("bookmarkFolders", JSONArray(list.map { it.name }).toString()).apply()
 
     companion object {
         const val DEFAULT_HOME = "https://www.google.com"

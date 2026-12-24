@@ -258,19 +258,31 @@ object Downloads {
             val bytes = if (meta.endsWith(";base64", true)) Base64.decode(payload, Base64.DEFAULT)
                 else URLDecoder.decode(payload, "UTF-8").toByteArray()
             if (bytes.size > 50 * 1024 * 1024) throw IllegalArgumentException()
-            val name = fileName("download", cd, mime)
-            val cr = Session.app.contentResolver
-            val uri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, name)
-                put(MediaStore.Downloads.MIME_TYPE, mime)
-                put(MediaStore.Downloads.IS_PENDING, 1)
-            }) ?: throw IllegalStateException()
-            cr.openOutputStream(uri)?.use { it.write(bytes) } ?: throw IllegalStateException()
-            cr.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+            val name = saveBytes(fileName("download", cd, mime), mime, bytes)
             Session.ui?.flash(L.t("已下載到「下載」資料夾：", "已下载到“下载”文件夹：", "Saved to Downloads: ") + name)
         } catch (e: Exception) {
             Session.ui?.flash(L.t("無法下載這個檔案", "无法下载这个文件", "Couldn't download this file"))
         }
+    }
+
+    /** 把內容存成「下載」資料夾裡的一個檔案，回傳實際的檔名（同名時系統會自動改名）；失敗會丟出例外，不留半個檔案。 */
+    fun saveBytes(name: String, mime: String, bytes: ByteArray): String {
+        val cr = Session.app.contentResolver
+        val uri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, name)
+            put(MediaStore.Downloads.MIME_TYPE, mime)
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }) ?: throw IllegalStateException("insert")
+        try {
+            cr.openOutputStream(uri)?.use { it.write(bytes) } ?: throw IllegalStateException("open")
+            cr.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+        } catch (e: Exception) {
+            try { cr.delete(uri, null, null) } catch (_: Exception) {}
+            throw e
+        }
+        return try {
+            cr.query(uri, arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+        } catch (_: Exception) { null } ?: name
     }
 
     private fun guessMime(name: String): String? =
