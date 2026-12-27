@@ -838,6 +838,12 @@ class SpanEngine {
     fun excludeSystemBack(v: ScreenView, on: Boolean) = backGesture.excludeSystemBack(v, on)
 
     fun onScreenTouch(v: ScreenView, ev: MotionEvent) {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) Diag.log("TOUCH") {
+            "按下 畫面區域=${v.region.toShortString()} 大小=${v.width}x${v.height} 模式=$mode" +
+                (if (webRoot == null) "　沒有網頁（不處理）" else "") +
+                (if (synthActive || v.width == 0 || v.region.isEmpty) "　略過（合成中/大小 0/區域空）" else "") +
+                (if (touchOwner != null && touchOwner !== v) "　另一個螢幕正在觸控" else "")
+        }
         val root = webRoot ?: return
         if (synthActive || v.width == 0 || v.region.isEmpty) return
         val action = ev.actionMasked
@@ -1556,7 +1562,8 @@ class SpanEngine {
     // ---------------- 全螢幕影片：只放在上螢幕 ----------------
 
     fun showCustomView(view: View, cb: WebChromeClient.CustomViewCallback) {
-        val root = webRoot ?: run { cb.onCustomViewHidden(); return }
+        val root = webRoot ?: run { Diag.log("FS", "沒有網頁畫面可以放全螢幕，取消"); cb.onCustomViewHidden(); return }
+        Diag.log("FS") { "顯示全螢幕畫面：模式=$mode 寬=$vw contentH=$contentH sideWidth=$sideWidth portraitTop=$portraitTop" }
         hideCustomView()
         val box = FrameLayout(root.context).apply { setBackgroundColor(Color.BLACK) }
         box.addView(view, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))

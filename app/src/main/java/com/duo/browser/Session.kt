@@ -86,6 +86,7 @@ object Session {
     fun init(ctx: Context) {
         if (::app.isInitialized) return
         app = ctx.applicationContext
+        Diag.init(app) // 測試版才會記錄
         // 測試版（debug）才開放 chrome://inspect 除錯網頁；正式版不開
         if ((app.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
             android.webkit.WebView.setWebContentsDebuggingEnabled(true)
@@ -108,6 +109,7 @@ object Session {
     private fun watchHomeKey() {
         val r = object : android.content.BroadcastReceiver() {
             override fun onReceive(c: Context, i: Intent) {
+                Diag.log("KEY") { "系統關閉對話框訊號 reason=${i.getStringExtra("reason")}　最後輸入=${if (inputFromPresentation) "下屏Presentation" else "畫面${lastInput?.let { (it as? ScreenActivity)?.displayKey }}"}　上屏可見=${topDisplay in visible}　下屏Pres=${bottomPres != null}" }
                 if (i.getStringExtra("reason") != "homekey") return
                 if (!inputFromPresentation) { thorHandoffNow(); return }
                 if (bottomPres == null) return
@@ -165,6 +167,25 @@ object Session {
         maxOf(it.physicalWidth, it.physicalHeight) == 1240 && minOf(it.physicalWidth, it.physicalHeight) == 1080
     }
 
+    private fun displayDesc(d: Display): String =
+        "#${d.displayId} ${d.mode.physicalWidth}x${d.mode.physicalHeight} 狀態=${d.state} 旗標=${d.flags} ${d.name}"
+
+    /** 問題紀錄匯出時附的裝置與設定資訊（測試版用）。 */
+    fun diagInfo(): String = buildString {
+        appendLine("Duo Browser ${UpdateChecker.currentVersion()}（${app.packageName}）")
+        appendLine("裝置：${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}（${android.os.Build.DEVICE}）")
+        appendLine("Android ${android.os.Build.VERSION.RELEASE}（SDK ${android.os.Build.VERSION.SDK_INT}）　${android.os.Build.DISPLAY}")
+        val wv = runCatching { android.webkit.WebView.getCurrentWebViewPackage() }.getOrNull()
+        appendLine("WebView：${wv?.packageName} ${wv?.versionName}")
+        appendLine("isThor=$isThor　Thor 螢幕模式=${thorMode()}　splitMode=$splitMode　上屏=$topDisplay　下屏=$bottomDisplay")
+        appendLine("螢幕：")
+        app.getSystemService(DisplayManager::class.java).displays.forEach { appendLine("  ${displayDesc(it)}") }
+        appendLine("量到的大小：$measured")
+        appendLine("畫面：${screens.map { (k, a) -> "$k(task ${a.taskId}${if (k in visible) " 可見" else ""})" }}　下屏Pres=${bottomPres != null}　bottomHidden=$bottomHidden")
+        appendLine("設定：豎屏模式=${prefs.portraitMode}　自動轉向=${prefs.autoRotate}　側邊工具列=${prefs.sideBar}　下屏放大裁切=${prefs.bottomCrop}　隱藏選單按鈕=${prefs.hideMenuBtn}")
+        if (isThor) appendLine("頁尾繼續上推=${prefs.pageEndPushUp}")
+    }
+
     private fun thorMode(): Int {
         if (!isThor) return 0
         return runCatching { Settings.System.getInt(app.contentResolver, THOR_SCREEN_MODE, 0) }.getOrDefault(0)
@@ -181,12 +202,16 @@ object Session {
         runCatching {
             app.contentResolver.registerContentObserver(Settings.System.getUriFor(THOR_SCREEN_MODE), false,
                 object : ContentObserver(main) {
-                    override fun onChange(selfChange: Boolean) = scheduleLayout()
+                    override fun onChange(selfChange: Boolean) {
+                        Diag.log("DISP") { "Thor 螢幕模式改變：${thorMode()}" }
+                        scheduleLayout()
+                    }
                 })
         }.onFailure { Log.w(TAG, "Thor screen mode unavailable", it) }
         val dm = app.getSystemService(DisplayManager::class.java)
         dm.registerDisplayListener(object : DisplayManager.DisplayListener {
             override fun onDisplayAdded(displayId: Int) {
+                Diag.log("DISP") { "螢幕新增 $displayId ${dm.getDisplay(displayId)?.let(::displayDesc)}" }
                 val display = dm.getDisplay(displayId) ?: return
                 if ((display.flags and Display.FLAG_PRIVATE) != 0 || !isThorLower(display)) return
                 detectDisplays()
@@ -194,6 +219,7 @@ object Session {
             }
 
             override fun onDisplayRemoved(displayId: Int) {
+                Diag.log("DISP") { "螢幕移除 $displayId（下屏=$bottomDisplay）" }
                 if (displayId != bottomDisplay) return
                 dismissBottomPresentation()
                 measured.remove(displayId)
@@ -202,6 +228,7 @@ object Session {
             }
 
             override fun onDisplayChanged(displayId: Int) {
+                if (displayId == bottomDisplay) Diag.log("DISP") { "下屏變更 ${dm.getDisplay(displayId)?.let(::displayDesc)}" }
                 if (displayId == bottomDisplay) scheduleLayout()
             }
         }, main)
@@ -251,6 +278,7 @@ object Session {
     val portraitWanted: Boolean get() = isReady && prefs.portraitMode && prefs.portrait && !splitMode
 
     fun reportSize(key: Int, w: Int, h: Int, dpi: Int) {
+        if (measured[key] != Measured(w, h, dpi)) Diag.log("SIZE") { "螢幕$key 量到 ${w}x$h dpi $dpi" }
         measured[key] = Measured(w, h, dpi)
         if (!engine.started) scheduleLayout() else scheduleGeometryCheck()
     }
@@ -266,6 +294,7 @@ object Session {
         val dpiOff = measured[keyFor(true)]?.let { it.dpi != engine.dpi } ?: false
         if (off(true) || off(false) || dpiOff) {
             Log.i(TAG, "螢幕比例與虛擬顯示器不符，重建（$measured）")
+            Diag.log("REBUILD") { "螢幕比例不符自動重建 #${autoRebuilds + 1}：$measured　上屏比例=${engine.topAspect} 下屏比例=${engine.bottomAspect} dpi=${engine.dpi}" }
             autoRebuilds++
             rebuild()
         }
@@ -345,6 +374,7 @@ object Session {
 
     fun register(a: ScreenActivity) {
         main.removeCallbacks(shutdownIfEmpty)
+        Diag.log("SCREEN") { "畫面建立 螢幕${a.displayKey} task ${a.taskId}${screens[a.displayKey]?.let { "（取代 task ${it.taskId}）" } ?: ""}" }
         screens[a.displayKey] = a
         main.post { cleanupStaleTasks(); updateRecents() }
     }
@@ -373,6 +403,7 @@ object Session {
 
     /** removedByUser = 使用者在多工畫面把 App 滑掉（Activity 被結束，不是被系統回收）。 */
     fun unregister(a: ScreenActivity, removedByUser: Boolean) {
+        Diag.log("SCREEN") { "畫面關閉 螢幕${a.displayKey} task ${a.taskId}　使用者滑掉=$removedByUser　App自己收=${a.finishedBySession}" }
         if (screens[a.displayKey] === a) {
             screens.remove(a.displayKey)
             visible.remove(a.displayKey)
@@ -421,8 +452,9 @@ object Session {
         bottomPres?.let { return it }
         val d = app.getSystemService(DisplayManager::class.java).getDisplay(bottomDisplay) ?: return null
         return try {
-            ScreenPresentation(app, d).also { it.show(); bottomPres = it }
+            ScreenPresentation(app, d).also { it.show(); bottomPres = it; Diag.log("PRES", "下屏 Presentation 建立") }
         } catch (e: Exception) {
+            Diag.log("PRES", "下屏 Presentation 建立失敗：$e")
             Log.w(TAG, "下屏 Presentation 建立失敗，改用 Activity", e)
             null
         }
@@ -431,6 +463,7 @@ object Session {
     private fun dismissBottomPresentation() {
         val p = bottomPres ?: return
         bottomPres = null
+        Diag.log("PRES", "下屏 Presentation 收起")
         p.host.screen.detach()
         try { p.dismiss() } catch (_: Exception) {}
     }
@@ -447,12 +480,15 @@ object Session {
      * 下屏就接不上（第一次按 Home 常常接不上、再試一次又可以）。
      */
     private fun thorHandoffNow() {
-        if (!isThor || bottomHidden || bottomPres == null || screens[bottomDisplay] != null) return
+        if (!isThor) return
+        Diag.log("HAND") { "按 Home 接手檢查：bottomHidden=$bottomHidden 下屏Pres=${bottomPres != null} 下屏畫面=${screens[bottomDisplay]?.taskId} 模式=${thorMode()} 下屏可用=${thorBottomAvailable(thorMode())} 上屏可見=${topDisplay in visible}" }
+        if (bottomHidden || bottomPres == null || screens[bottomDisplay] != null) return
         if (!thorBottomAvailable(thorMode())) return
         val top = screens[topDisplay]?.takeIf { topDisplay in visible && !it.isFinishing } ?: return
         val now = SystemClock.uptimeMillis()
-        if (now - thorHandoffAt < 3000) return // 連按 Home：剛開的下屏畫面還沒註冊好，不要再開一個
+        if (now - thorHandoffAt < 3000) { Diag.log("HAND", "3 秒內連按 Home，略過"); return } // 連按 Home：剛開的下屏畫面還沒註冊好，不要再開一個
         thorHandoffAt = now
+        Diag.log("HAND", "按 Home 當下開下屏畫面")
         bottomStartRequestedAt = 0L
         startBottomActivity(top)
         // 這次如果被系統擋掉，上屏離開後 1 秒就再試（不要等滿 3 秒：那時下屏已經在看了，換畫面很明顯）
@@ -462,10 +498,14 @@ object Session {
     /** 上屏回到桌面後，下屏要變成獨立的 Activity（單屏瀏覽器），不然系統會把 App 當成背景。 */
     private fun startBottomActivity(from: Context = app) {
         val now = SystemClock.uptimeMillis()
-        if (now - bottomStartRequestedAt < 3000) return
+        if (now - bottomStartRequestedAt < 3000) {
+            Diag.log("START") { "開下屏畫面：距上次 ${now - bottomStartRequestedAt} ms，先不開" }
+            return
+        }
         // 已經開好（只是還沒顯示）就不要再開一個（MULTIPLE_TASK 會變成兩個畫面）
         screens[bottomDisplay]?.takeIf { !it.isFinishing }?.let { a ->
             bottomStartRequestedAt = now
+            Diag.log("START") { "開下屏畫面：已經有 task ${a.taskId}，改成帶到前面" }
             try {
                 app.getSystemService(ActivityManager::class.java).appTasks
                     .firstOrNull { it.taskInfo.taskId == a.taskId }?.moveToFront()
@@ -480,11 +520,17 @@ object Session {
         val o = ActivityOptions.makeBasic().setLaunchDisplayId(bottomDisplay)
         // 接手時下屏原本就有畫面：不要閃一下啟動畫面（App 圖示）
         if (android.os.Build.VERSION.SDK_INT >= 33) o.setSplashScreenStyle(android.window.SplashScreen.SPLASH_SCREEN_STYLE_SOLID_COLOR)
+        Diag.log("START") { "開下屏畫面：從${if (from is ScreenActivity) "畫面${from.displayKey}" else "App"}啟動（上屏可見=${topDisplay in visible}）" }
         try {
             from.startActivity(i, o.toBundle())
         } catch (e: Exception) {
+            Diag.log("START", "開下屏畫面失敗：$e")
             Log.w(TAG, "無法在下屏開啟畫面", e)
         }
+        // 系統擋掉「從背景開畫面」時不會報錯：過一下看畫面有沒有真的出來
+        if (Diag.on) main.postDelayed({
+            Diag.log("START") { "開下屏畫面 1.5 秒後：下屏畫面=${screens[bottomDisplay]?.taskId ?: "沒有出現（可能被系統擋掉）"}" }
+        }, 1500)
     }
 
     private var afterBottomIme: (() -> Unit)? = null
@@ -554,6 +600,7 @@ object Session {
     fun isShownOn(display: Int): Boolean = display in visible
 
     fun setVisible(a: ScreenActivity, v: Boolean) {
+        Diag.log("SCREEN") { "畫面${if (v) "顯示" else "隱藏"} 螢幕${a.displayKey} task ${a.taskId}${if (screens[a.displayKey] !== a) "（不是目前的畫面，略過）" else ""}" }
         if (screens[a.displayKey] !== a) return
         if (v) visible.add(a.displayKey) else visible.remove(a.displayKey)
         AutoRotate.update(visible.isNotEmpty())
@@ -561,6 +608,7 @@ object Session {
     }
 
     private val layoutRunnable = Runnable { applyLayout() }
+    private var lastLayoutLog = ""
 
     private fun scheduleLayout() {
         main.removeCallbacks(layoutRunnable)
@@ -601,6 +649,7 @@ object Session {
                         val handingOff = isThor && now - thorHandoffAt < 3000
                         screens[bottomDisplay]?.let { a ->
                             if (!a.isFinishing && !handingOff) {
+                                Diag.log("SCREEN") { "雙屏恢復：收掉下屏畫面 task ${a.taskId}" }
                                 a.finishedBySession = true; a.finishAndRemoveTask()
                                 // 按了 Home 卻沒真的離開：下屏畫面搶走的焦點還給上屏（不然上屏叫不出鍵盤、手把沒反應）
                                 if (isThor && thorHandoffAt != 0L) { thorHandoffAt = 0L; main.post { focusTopScreen() } }
@@ -626,6 +675,7 @@ object Session {
                 } else if (isThor && visibleTop == null && topGoneSince != 0L && now - topGoneSince > 7000 && !isKeyguardLocked()) {
                     // Thor：上屏回到桌面後一直接不上（系統擋掉）就別一直重試、讓 Presentation 蓋著下屏，
                     // 先收起下屏；回到 App（上屏再出現）時就恢復雙屏
+                    Diag.log("HAND", "上屏離開超過 7 秒下屏還是接不上：先收起下屏")
                     dismissBottomPresentation()
                     thorGaveUp = true
                     topGoneSince = 0L
@@ -639,6 +689,15 @@ object Session {
                 bh = botAct?.host
                 topGoneSince = 0L // 螢幕關著、鎖屏時不算「一直接不上」的時間
             }
+        }
+        if (Diag.on) {
+            val s = "上屏=${if (th != null) "顯示" else "無"} 下屏=${when { bh == null -> "無"; bh === bottomPres?.host -> "Presentation"; else -> "畫面" }}" +
+                "　上屏畫面=${screens[topDisplay]?.taskId}${if (topDisplay in visible) "可見" else ""} 下屏畫面=${screens[bottomDisplay]?.taskId}${if (bottomDisplay in visible) "可見" else ""}" +
+                "　模式=$mode 下屏可用=$bottomAvailable 亮屏=${isInteractive()} 鎖屏=${isKeyguardLocked()} hidden=$bottomHidden 放棄=$thorGaveUp" +
+                "　等接手=${if (topGoneSince != 0L) "${SystemClock.uptimeMillis() - topGoneSince}ms" else "-"}"
+            // 等接手的毫秒數每次都不同，比較時去掉
+            val key = s.substringBefore("　等接手") + (topGoneSince != 0L)
+            if (key != lastLayoutLog) { lastLayoutLog = key; Diag.log("LAYOUT", s) }
         }
 
         screens.values.forEach { a -> a.allHosts().forEach { it.screen.detach(); it.contentRotation = 0 } }
@@ -1012,6 +1071,7 @@ object Session {
      * @param afterUi 重建完、新的介面建立後要做的事（例如回到設定頁）
      */
     fun rebuild(afterUi: ((BrowserUi) -> Unit)? = null) {
+        Diag.log("REBUILD") { "重建畫面（網頁重新排版）" + Throwable().stackTrace.drop(1).take(3).joinToString(" ← ") { "${it.fileName}:${it.lineNumber}" } }
         val b = Bundle()
         browser?.saveState(b)
         savedTabs = b

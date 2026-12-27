@@ -697,18 +697,21 @@ class Browser {
                 // 網頁接手就馬上離開真的全螢幕，網頁收到 fullscreenchange 時換成假全螢幕
                 // （真的全螢幕要等這個畫面放上去才會完成，網頁也才知道是哪個元素，所以先照常顯示）
                 val ask = isShown(t) && Session.engine.topRatio(t.web) > 0f
+                Diag.log("FS") { "網頁要求全螢幕（${Diag.host(t.pageUrl)}）　分頁顯示中=${isShown(t)} topRatio=${Session.engine.topRatio(t.web)} 下屏模式=${Session.engine.mode} 改假全螢幕=$ask" }
                 // 切換過程中螢幕先停在原本的畫面（不讓真的全螢幕、退回網頁這幾個中間畫面閃出來）
                 if (ask) Session.engine.freeze(1500)
                 Session.engine.showCustomView(view, callback)
                 if (ask) {
                     pendingCustom = view to callback
                     t.web.evaluateJavascript("window.__duoNativeFs?window.__duoNativeFs():''") { r ->
+                        Diag.log("FS") { "網頁假全螢幕判斷結果：$r" }
                         if (r != "\"1\"") { pendingCustom = null; Session.engine.unfreeze() }
                     }
                 }
             }
 
             override fun onHideCustomView() {
+                Diag.log("FS", "網頁結束全螢幕")
                 pendingCustom = null
                 Session.engine.hideCustomView()
             }
@@ -1355,7 +1358,9 @@ class Browser {
         fun fsState(on: Boolean) {
             // 安全：任何網頁都呼叫得到這裡。進入全螢幕會收起豎屏工具列（網址），
             // 只接受使用者剛按過（5 秒內）的，免得網頁自己收起網址列、畫一條假的騙人
+            Diag.log("FS") { "網頁回報全螢幕狀態 on=$on　5 秒內有操作=${Session.engine.userInputWithin(5000)}" }
             if (on && !Session.engine.userInputWithin(5000)) {
+                Diag.log("FS", "全螢幕被拒絕：5 秒內沒有偵測到使用者操作")
                 Session.main.post { Session.engine.unfreeze() } // 真全螢幕轉假全螢幕時畫面在等這裡，不能一直停著
                 return
             }

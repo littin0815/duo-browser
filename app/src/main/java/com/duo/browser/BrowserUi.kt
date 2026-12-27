@@ -3097,6 +3097,29 @@ class BrowserUi(
         val p = Session.prefs
         beginPage(ListMode.SETTINGS, 3)
 
+        // ---- 問題紀錄（只有測試版）----
+        if (Diag.on) {
+            val dg = section(L.t("問題紀錄（測試版）", "问题记录（测试版）", "Problem log (test build)"))
+            row(dg, "info", L.t("剛剛出問題了", "刚刚出问题了", "Something just went wrong"),
+                L.t("在紀錄裡標出出事的時間點；當機重開後，先打開 App 再按", "在记录里标出出事的时间点；死机重启后，先打开 App 再按",
+                    "Marks this moment in the log; after a freeze/reboot, open the app first, then tap")) {
+                Diag.mark()
+                flash(L.t("已標記，謝謝！", "已标记，谢谢！", "Marked, thanks!"))
+            }
+            row(dg, "share", L.t("匯出紀錄", "导出记录", "Export log"),
+                L.t("打包成 zip 傳給我們（不含網址和瀏覽內容）", "打包成 zip 传给我们（不含网址和浏览内容）", "Zip it and send it to us (no URLs or page content)")) {
+                flash(L.t("正在打包…", "正在打包…", "Packing…"))
+                Diag.export(Session.diagInfo()) { ok ->
+                    if (!ok) flash(L.t("匯出失敗", "导出失败", "Export failed"))
+                }
+            }
+            row(dg, "trash", L.t("清除紀錄", "清除记录", "Clear log"),
+                L.t("刪掉舊紀錄，從頭開始記", "删掉旧记录，从头开始记", "Delete the old log and start over")) {
+                Diag.clear()
+                flash(L.t("紀錄已清除", "记录已清除", "Log cleared"))
+            }
+        }
+
         // ---- 一般 ----
         val gen = section(L.t("一般", "通用", "General"))
         // 語言（固定同時顯示中英文，選錯語言時也看得懂）
